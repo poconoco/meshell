@@ -1,14 +1,14 @@
-# Meshell - Meshtastic Terminal Router
+# Meshell (Meshtastic Shell) a Linuix Terminal via Meshtastic network
 
-A service that creates a virtual terminal and connects it to a Meshtastic node via USB.
+A service that can be started on a Linux system with meshtastic node attached via serial interface. It creates a virtual terminal and provides a given remote node ability to run commands with it.
 
 ## Features
 
 - Connects to Meshtastic node via serial port
 - Listens for messages from a specified remote node
-- Verifies message integrity with public key
+- Authenticates message with given public key
 - Routes messages between the remote Meshtastic node and virtual terminal in both directions
-- Truncates messages to 200 bytes max
+- Truncates output lines to 200 bytes
 - Adds CR character to terminal output if not already present before sending it to the remote node
 
 ## Usage
