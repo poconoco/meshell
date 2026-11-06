@@ -82,16 +82,12 @@ class MeshellService:
     
     def on_message_received(self, packet):
         """Handle incoming messages from Meshtastic."""
-        print(f"DEBUG: Received packet: {packet}")
-        
         # Check if this is a TEXT_MESSAGE_APP packet
         if 'decoded' in packet:
             decoded = packet['decoded']
             # Some versions use 'portnum', others use 'port'
             port = decoded.get('portnum') or decoded.get('port')
             if port == 'TEXT_MESSAGE_APP':
-                print(f"DEBUG: TEXT_MESSAGE_APP packet received from node {packet.get('from', 'unknown')}")
-                
                 # Get the message content
                 message = None
                 if 'text' in decoded:
@@ -108,15 +104,14 @@ class MeshellService:
                         message = str(payload)
                 
                 if message:
-                    print(f"Received command: {message}")
+                    sender_node_id = packet.get('from', 'unknown')
+                    print(f"IN: Command from node {sender_node_id}: {message}")
                     
                     # Execute the command and get output
                     output = run_command_in_terminal(message)
-                    print(f"Command output: {repr(output)}")
                     
                     # Send the output back to the original sender node
                     # Use the 'from' field to identify the sender node
-                    sender_node_id = packet.get('from')
                     if sender_node_id:
                         self.send_text_message(output, sender_node_id)
                     else:
@@ -136,9 +131,8 @@ class MeshellService:
             
             # Send the message via Meshtastic
             if self.interface:
-                print(f"Attempting to send message to node {destination_id}: {repr(message)}")
+                print(f"OUT: Sending to node {destination_id}: {message}")
                 self.interface.sendText(message, destinationId=destination_id)
-                print(f"Sent message to node {destination_id}: {message}")
             else:
                 print("ERROR: Interface not connected, cannot send message")
         except Exception as e:
