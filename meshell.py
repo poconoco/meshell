@@ -8,68 +8,81 @@ import sys
 import os
 import subprocess
 import time
-from pubsub import pub
-from meshtastic.serial_interface import SerialInterface
-from meshtastic import mesh_pb2, node
+import select
+import pty
 import threading
 import queue
 import base64
-
-def run_command_in_terminal(command):
-    """Execute a command in a virtual terminal and return the output."""
-    try:
-        # Add newline if not present
-        if not command.endswith('\n'):
-            command += '\n'
-        
-        # Run the command and capture output
-        result = subprocess.run(
-            command,
-            shell=True,
-            capture_output=True,
-            text=True,
-            timeout=30
-        )
-        
-        output = result.stdout + result.stderr
-        
-        # Add CR if not present (for proper terminal handling)
-        if output and not output.endswith('\r\n'):
-            output += '\r\n'
-            
-        return output
-    except subprocess.TimeoutExpired:
-        return "Command timed out\n"
-    except Exception as e:
-        return f"Error executing command: {str(e)}\n"
-
-def parse_node_id(node_id_str):
-    """Parse node ID, handling both decimal and hex formats."""
-    # Remove any leading ! if present
-    if node_id_str.startswith('!'):
-        node_id_str = node_id_str[1:]
-    
-    # If it's already a number, return it
-    try:
-        return int(node_id_str)
-    except ValueError:
-        # If it's hex, convert it
-        try:
-            return int(node_id_str, 16)
-        except ValueError:
-            return None
+from pubsub import pub
+from meshtastic.serial_interface import SerialInterface
+from meshtastic import mesh_pb2, node
+import signal
+import errno
 
 class MeshellService:
     def __init__(self, port, node_id, public_key):
         self.port = port
-        self.node_id = parse_node_id(node_id)
+        self.node_id = self.parse_node_id(node_id)
         self.public_key = public_key
         self.interface = None
         self.running = False
+        self.terminal_pid = None
+        self.terminal_master = None
+        self.terminal_slave = None
+        self.terminal_process = None
+        self.terminal_output_queue = queue.Queue()
+        self.terminal_input_queue = queue.Queue()
+        self.terminal_thread = None
+        self.output_buffer = ""
+        self.buffer_lock = threading.Lock()
         # Store both decimal and hex representations for comparison
         self.authorized_node_decimal = self.node_id
         self.authorized_node_hex = f"!{self.node_id:08x}"
+        self.last_output_time = time.time()
+        self.message_buffer = ""
+        self.buffer_lock = threading.Lock()
+
+    def parse_node_id(self, node_id_str):
+        """Parse node ID, handling both decimal and hex formats."""
+        # Remove any leading ! if present
+        if node_id_str.startswith('!'):
+            node_id_str = node_id_str[1:]
         
+        # If it's already a number, return it
+        try:
+            return int(node_id_str)
+        except ValueError:
+            # If it's hex, convert it
+            try:
+                return int(node_id_str, 16)
+            except ValueError:
+                return None
+
+    def create_terminal(self):
+        """Create a pseudo-terminal for shell session."""
+        try:
+            # Create a pty pair
+            self.terminal_master, self.terminal_slave = pty.openpty()
+            
+            # Start bash in the slave side
+            self.terminal_process = subprocess.Popen(
+                ['/bin/bash'],
+                stdin=self.terminal_slave,
+                stdout=self.terminal_slave,
+                stderr=self.terminal_slave,
+                close_fds=True,
+                preexec_fn=os.setsid
+            )
+            
+            # Close the slave side in the parent process
+            os.close(self.terminal_slave)
+            
+            print(f"Created terminal with PID: {self.terminal_process.pid}")
+            return True
+        except Exception as e:
+            print(f"Failed to create terminal: {e}")
+            return False
+
     def connect(self):
         """Connect to the Meshtastic node."""
         try:
@@ -83,7 +96,109 @@ class MeshellService:
         except Exception as e:
             print(f"Failed to connect to Meshtastic: {e}")
             return False
-    
+
+    def read_terminal_output(self):
+        """Read output from terminal asynchronously."""
+        while self.running and self.terminal_master is not None:
+            try:
+                # Check if there's data available
+                ready, _, _ = select.select([self.terminal_master], [], [], 0.1)
+                if ready:
+                    data = os.read(self.terminal_master, 1024)
+                    if data:
+                        decoded_data = data.decode('utf-8', errors='ignore')
+                        with self.buffer_lock:
+                            self.message_buffer += decoded_data
+                            self.last_output_time = time.time()
+                            
+                        # Process the buffer to send messages when needed
+                        self.process_buffer()
+                else:
+                    # Check if timeout has occurred for buffered data
+                    if self.message_buffer and (time.time() - self.last_output_time) > 2:
+                        self.process_buffer()
+                        
+            except OSError as e:
+                if e.errno != errno.EIO:
+                    print(f"Error reading terminal: {e}")
+                break
+            except Exception as e:
+                print(f"Unexpected error in terminal reading: {e}")
+                break
+
+    def process_buffer(self):
+        """Process the buffer and send data when appropriate."""
+        with self.buffer_lock:
+            if not self.message_buffer:
+                return
+                
+            # Check if we have a full message (200 bytes or more, or CR/LF)
+            message_to_send = ""
+            remaining_buffer = ""
+            
+            # Split by lines to check for line endings
+            lines = self.message_buffer.split('\n')
+            
+            if len(self.message_buffer) >= 200:
+                # Send up to 200 bytes
+                message_to_send = self.message_buffer[:200]
+                remaining_buffer = self.message_buffer[200:]
+            elif len(lines) > 1:
+                # We have complete lines, send them
+                last_line = lines[-1]
+                if last_line == "":
+                    # Complete lines with line endings
+                    message_to_send = self.message_buffer
+                    remaining_buffer = ""
+                else:
+                    # Partial line, keep in buffer
+                    message_to_send = '\n'.join(lines[:-1]) + '\n'
+                    remaining_buffer = last_line
+            else:
+                # Check for timeout
+                if (time.time() - self.last_output_time) > 2:
+                    # Send whatever we have
+                    message_to_send = self.message_buffer
+                    remaining_buffer = ""
+                else:
+                    # Keep for now
+                    return
+                    
+            if message_to_send:
+                # Clean up message for sending
+                message_to_send = message_to_send.rstrip('\r\n')
+                if not message_to_send.endswith('\r\n'):
+                    message_to_send += '\r\n'
+                
+                print(f"Sending terminal output: {repr(message_to_send)}")
+                # Send to node
+                if self.interface:
+                    try:
+                        self.interface.sendText(message_to_send, destinationId=self.authorized_node_decimal)
+                    except Exception as e:
+                        print(f"Failed to send message: {e}")
+                else:
+                    print("ERROR: Interface not connected, cannot send message")
+                    
+            self.message_buffer = remaining_buffer
+
+    def handle_terminal_input(self):
+        """Handle input from terminal input queue."""
+        while self.running and self.terminal_master is not None:
+            try:
+                # Check if there's data to write to terminal
+                try:
+                    data = self.terminal_input_queue.get_nowait()
+                    if data:
+                        os.write(self.terminal_master, data.encode('utf-8'))
+                except queue.Empty:
+                    pass
+                    
+                time.sleep(0.01)  # Small delay to prevent busy waiting
+            except Exception as e:
+                print(f"Error handling terminal input: {e}")
+                break
+
     def on_message_received(self, packet):
         """Handle incoming messages from Meshtastic."""
         # Check if this is a TEXT_MESSAGE_APP packet
@@ -126,14 +241,13 @@ class MeshellService:
                     if sender_as_decimal == self.authorized_node_decimal:
                         print(f"IN: Command from node {sender_node_id}: {message}")
                         
-                        # Execute the command and get output
-                        output = run_command_in_terminal(message)
-                        
-                        # Send the output back to the original sender node
-                        self.send_text_message(output, sender_node_id)
+                        # Add CR if not present and send to terminal
+                        if not message.endswith('\n'):
+                            message += '\n'
+                        self.terminal_input_queue.put(message)
                     else:
                         print(f"IGNORE: Command from unauthorized node {sender_node_id}: {message}")
-    
+
     def send_text_message(self, message, destination_id=None):
         """Send a text message back to the specified node."""
         try:
@@ -148,25 +262,37 @@ class MeshellService:
             
             # Send the message via Meshtastic
             if self.interface:
-                print(f"OUT: Sending to node {destination_id}: {message}")
+                print(f"OUT: Sending to node {destination_id}: {repr(message)}")
                 self.interface.sendText(message, destinationId=destination_id)
             else:
                 print("ERROR: Interface not connected, cannot send message")
         except Exception as e:
             print(f"Failed to send message: {e}")
-    
+
     def start(self):
         """Start the service."""
         if not self.connect():
             print("Failed to connect to Meshtastic device")
             return
-        
+            
+        if not self.create_terminal():
+            print("Failed to create terminal")
+            return
+            
         # Register the callback for incoming messages
         pub.subscribe(self.on_message_received, "meshtastic.receive")
         print("Service started. Waiting for messages...")
-        
+
         self.running = True
         
+        # Start terminal reading thread
+        self.terminal_thread = threading.Thread(target=self.read_terminal_output, daemon=True)
+        self.terminal_thread.start()
+        
+        # Start terminal input handler thread
+        input_thread = threading.Thread(target=self.handle_terminal_input, daemon=True)
+        input_thread.start()
+
         try:
             # Keep the service running
             while self.running:
@@ -174,10 +300,28 @@ class MeshellService:
         except KeyboardInterrupt:
             print("Stopping service...")
             self.stop()
-    
+
     def stop(self):
         """Stop the service."""
         self.running = False
+        
+        # Cleanup terminal
+        if self.terminal_process:
+            try:
+                self.terminal_process.terminate()
+                self.terminal_process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.terminal_process.kill()
+            except Exception as e:
+                print(f"Error terminating terminal process: {e}")
+        
+        # Close terminal file descriptors
+        if self.terminal_master:
+            try:
+                os.close(self.terminal_master)
+            except Exception as e:
+                print(f"Error closing terminal master: {e}")
+        
         if self.interface:
             self.interface.close()
         print("Service stopped")

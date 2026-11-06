@@ -1,4 +1,4 @@
-# Meshell (Meshtastic Shell) a Linuix Terminal via Meshtastic network
+# Meshell (Meshtastic Shell) a Linux Terminal via Meshtastic network
 
 A service that can be started on a Linux system with meshtastic node attached via serial interface. It creates a virtual terminal and provides a given remote node ability to run commands with it.
 
@@ -10,6 +10,10 @@ A service that can be started on a Linux system with meshtastic node attached vi
 - Routes messages between the remote Meshtastic node and virtual terminal in both directions
 - Truncates output lines to 200 bytes
 - Adds CR character to terminal output if not already present before sending it to the remote node
+- Maintains persistent terminal session across commands
+- Supports asynchronous communication in both directions
+- Handles interactive commands like sudo with password prompts
+- Implements proper terminal I/O with pty for full shell capabilities
 
 ## Usage
 
@@ -28,6 +32,7 @@ python3 meshell.py --port /dev/ACM0 --node 12345678 --key abcdef12345678
 - Python 3.6+
 - meshtastic library
 - pyserial library
+- pty module (usually included with Python)
 
 ## Setup
 
