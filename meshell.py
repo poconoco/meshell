@@ -20,7 +20,33 @@ import signal
 import errno
 import re
 
+# Configuration constants
+MAX_MESSAGE_LENGTH = 200
+TERMINAL_TIMEOUT = 2.0
+FILTERED_OUTPUT_PATTERNS = [
+    r'^\s*\r\n$',
+    r'^\x1b\[[0-9;]*m$',
+    r'^\x1b\]0;.*\x07.*\r\n$',
+    r'^\x1b\[[0-9;]*m$',
+    r'^\x1b\[[0-9;]*m.*\x1b\[[0-9;]*m$',
+    r'^\x1b\]133;P.*\x07$',
+]
+
+# Terminal environment configuration
+TERMINAL_ENV_VARS = {
+    'PS1': '',
+    'MESHELL': 'yes',  # This can be used by .bashrc to override preset PS1
+    'TERM': 'dumb',    # Use dumb terminal to avoid escape sequences
+    'HISTFILE': '/dev/null',  # Disable history file
+    'HISTSIZE': '0',   # Disable history size
+    'HOME': '/tmp',    # Set a safe home directory
+    'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'  # Minimal path
+}
+
+
 class MeshellService:
+    """A service that creates a virtual terminal and connects it to a Meshtastic node via USB."""
+
     def __init__(self, port, node_id, public_key):
         self.port = port
         self.node_id = self.parse_node_id(node_id)
@@ -41,7 +67,6 @@ class MeshellService:
         self.authorized_node_hex = f"!{self.node_id:08x}"
         self.last_output_time = time.time()
         self.message_buffer = ""
-        self.buffer_lock = threading.Lock()
         self.last_command = ""
         self.prompt_pattern = re.compile(r'\x1b\[[0-9;]*m')  # ANSI escape sequences
 
@@ -70,15 +95,7 @@ class MeshellService:
             # Start bash with environment that signals Meshtastic shell mode
             env = os.environ.copy()
             # Set MESHELL environment variable to signal special mode
-            env.update({
-                'PS1': '',
-                'MESHELL': 'yes',  # This can be used by .bashrc to override preset PS1
-                'TERM': 'dumb',    # Use dumb terminal to avoid escape sequences
-                'HISTFILE': '/dev/null',  # Disable history file
-                'HISTSIZE': '0',   # Disable history size
-                'HOME': os.environ.get('HOME', '/tmp'),  # Set a safe home
-                'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'  # Minimal path
-            })
+            env.update(TERMINAL_ENV_VARS)
 
             # Start bash without any special prompt arguments
             bash_cmd = "/bin/bash"
@@ -138,7 +155,7 @@ class MeshellService:
                             self.process_buffer()
                 else:
                     # Check if timeout has occurred for buffered data
-                    if self.message_buffer and (time.time() - self.last_output_time) > 2:
+                    if self.message_buffer and (time.time() - self.last_output_time) > TERMINAL_TIMEOUT:
                         self.process_buffer()
 
             except OSError as e:
@@ -154,24 +171,12 @@ class MeshellService:
         # Remove ANSI escape sequences (they're mostly for terminal formatting)
         clean_output = self.prompt_pattern.sub('', output)
 
-        # Filter out common unwanted messages
-        unwanted_patterns = [
-            r'^Agent pid \d+\r\n$',  # Agent pid messages
-            r'^Identity added:.*\r\n$',  # SSH identity messages
-            r'^\s*\r\n$',  # Empty lines
-            r'^\x1b\[[0-9;]*m$',  # Just escape sequences
-            r'^\x1b\]0;.*\x07.*\r\n$',  # Title sequences
-            r'^\x1b\[[0-9;]*m$',  # Any remaining ANSI sequences
-            r'^\x1b\[[0-9;]*m.*\x1b\[[0-9;]*m$',  # Complex sequences
-            r'^\x1b\]133;P.*\x07$',  # xterm title sequences
-        ]
-
         # Check if output matches last command (should be filtered out)
         if self.last_command and clean_output.strip() == self.last_command.strip():
             return ""
 
-        # Filter out the patterns
-        for pattern in unwanted_patterns:
+        # Filter out common unwanted messages
+        for pattern in FILTERED_OUTPUT_PATTERNS:
             clean_output = re.sub(pattern, '', clean_output, flags=re.MULTILINE)
 
         # Remove trailing whitespace but KEEP newlines
@@ -196,10 +201,10 @@ class MeshellService:
             # Split by lines to check for line endings
             lines = self.message_buffer.split('\n')
 
-            if len(self.message_buffer) >= 200:
+            if len(self.message_buffer) >= MAX_MESSAGE_LENGTH:
                 # Send up to 200 bytes
-                message_to_send = self.message_buffer[:200]
-                remaining_buffer = self.message_buffer[200:]
+                message_to_send = self.message_buffer[:MAX_MESSAGE_LENGTH]
+                remaining_buffer = self.message_buffer[MAX_MESSAGE_LENGTH:]
             elif len(lines) > 1:
                 # We have complete lines, send them
                 last_line = lines[-1]
@@ -213,7 +218,7 @@ class MeshellService:
                     remaining_buffer = last_line
             else:
                 # Check for timeout
-                if (time.time() - self.last_output_time) > 2:
+                if (time.time() - self.last_output_time) > TERMINAL_TIMEOUT:
                     # Send whatever we have
                     message_to_send = self.message_buffer
                     remaining_buffer = ""
@@ -317,8 +322,8 @@ class MeshellService:
                 destination_id = self.node_id
 
             # Make sure message is not too long (200 bytes max)
-            if len(message) > 200:
-                message = message[:200]
+            if len(message) > MAX_MESSAGE_LENGTH:
+                message = message[:MAX_MESSAGE_LENGTH]
                 print("Message truncated to 200 characters")
 
             # Send the message via Meshtastic
@@ -387,6 +392,7 @@ class MeshellService:
             self.interface.close()
         print("Service stopped")
 
+
 def main():
     parser = argparse.ArgumentParser(description='Meshell - Meshtastic Terminal Router')
     parser.add_argument('--port', required=True, help='Serial port for Meshtastic (e.g., /dev/ACM0)')
@@ -398,6 +404,7 @@ def main():
     # Create and start the service
     service = MeshellService(args.port, args.node, args.key)
     service.start()
+
 
 if __name__ == '__main__':
     main()
