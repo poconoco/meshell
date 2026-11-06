@@ -64,14 +64,21 @@ class MeshellService:
             # Create a pty pair
             self.terminal_master, self.terminal_slave = pty.openpty()
             
-            # Start bash in the slave side
+            # Start bash with environment that suppresses prompt
+            env = os.environ.copy()
+            env['PS1'] = ''  # Empty prompt
+            env['PS2'] = ''  # Empty continuation prompt
+            env['PROMPT_COMMAND'] = ''  # No prompt command
+            
+            # Start bash in the slave side with clean environment
             self.terminal_process = subprocess.Popen(
-                ['/bin/bash'],
+                ['/bin/bash', '-i'],  # Interactive bash
                 stdin=self.terminal_slave,
                 stdout=self.terminal_slave,
                 stderr=self.terminal_slave,
                 close_fds=True,
-                preexec_fn=os.setsid
+                preexec_fn=os.setsid,
+                env=env
             )
             
             # Close the slave side in the parent process
