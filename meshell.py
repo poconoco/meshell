@@ -50,7 +50,7 @@ class MeshellService:
         # Remove any leading ! if present
         if node_id_str.startswith('!'):
             node_id_str = node_id_str[1:]
-        
+
         # If it's already a number, return it
         try:
             return int(node_id_str)
@@ -66,27 +66,24 @@ class MeshellService:
         try:
             # Create a pty pair
             self.terminal_master, self.terminal_slave = pty.openpty()
-            
-            # Start bash with environment that suppresses prompt and unwanted output
+
+            # Start bash with environment that signals Meshtastic shell mode
             env = os.environ.copy()
-            # Set a very minimal environment to avoid prompt and shell features
+            # Set MESHELL environment variable to signal special mode
             env.update({
-                'PS1': '',              # Empty primary prompt
-                'PS2': '',              # Empty continuation prompt  
-                'PROMPT_COMMAND': '',   # No prompt command
+                'PS1': '',
+                'MESHELL': 'yes',  # This can be used by .bashrc to override preset PS1
+                'TERM': 'dumb',    # Use dumb terminal to avoid escape sequences
                 'HISTFILE': '/dev/null',  # Disable history file
-                'HISTSIZE': '0',        # Disable history size
-                'TERM': 'dumb',         # Use dumb terminal to avoid escape sequences
-                'SHELL': '/bin/bash',
-                'BASH_ENV': '/dev/null',  # Prevent loading of .bashrc files
-                'ENV': '/dev/null',     # Prevent loading of environment files
+                'HISTSIZE': '0',   # Disable history size
                 'HOME': os.environ.get('HOME', '/tmp'),  # Set a safe home
                 'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'  # Minimal path
             })
-            
-            # Start bash with clean environment - fix the argument order
+
+            # Start bash without any special prompt arguments
+            bash_cmd = "/bin/bash"
             self.terminal_process = subprocess.Popen(
-                ['/bin/bash', '-i', '-c', 'PS1=""; PS2=""; PROMPT_COMMAND=""; HISTFILE="/dev/null"; HISTSIZE="0"; exec bash'],
+                [bash_cmd],
                 stdin=self.terminal_slave,
                 stdout=self.terminal_slave,
                 stderr=self.terminal_slave,
@@ -94,10 +91,10 @@ class MeshellService:
                 preexec_fn=os.setsid,
                 env=env
             )
-            
+
             # Close the slave side in the parent process
             os.close(self.terminal_slave)
-            
+
             print(f"Created terminal with PID: {self.terminal_process.pid}")
             return True
         except Exception as e:
@@ -128,22 +125,22 @@ class MeshellService:
                     data = os.read(self.terminal_master, 1024)
                     if data:
                         decoded_data = data.decode('utf-8', errors='ignore')
-                        
+
                         # Filter out unwanted messages (shell startup, agent messages, etc)
                         filtered_data = self.filter_output(decoded_data)
-                        
+
                         if filtered_data:
                             with self.buffer_lock:
                                 self.message_buffer += filtered_data
                                 self.last_output_time = time.time()
-                            
+
                             # Process the buffer to send messages when needed
                             self.process_buffer()
                 else:
                     # Check if timeout has occurred for buffered data
                     if self.message_buffer and (time.time() - self.last_output_time) > 2:
                         self.process_buffer()
-                        
+
             except OSError as e:
                 if e.errno != errno.EIO:
                     print(f"Error reading terminal: {e}")
@@ -156,7 +153,7 @@ class MeshellService:
         """Filter out unwanted output like prompts, shell startup messages, etc."""
         # Remove ANSI escape sequences (they're mostly for terminal formatting)
         clean_output = self.prompt_pattern.sub('', output)
-        
+
         # Filter out common unwanted messages
         unwanted_patterns = [
             r'^Agent pid \d+\r\n$',  # Agent pid messages
@@ -166,23 +163,24 @@ class MeshellService:
             r'^\x1b\]0;.*\x07.*\r\n$',  # Title sequences
             r'^\x1b\[[0-9;]*m$',  # Any remaining ANSI sequences
             r'^\x1b\[[0-9;]*m.*\x1b\[[0-9;]*m$',  # Complex sequences
+            r'^\x1b\]133;P.*\x07$',  # xterm title sequences
         ]
-        
+
         # Check if output matches last command (should be filtered out)
         if self.last_command and clean_output.strip() == self.last_command.strip():
             return ""
-            
+
         # Filter out the patterns
         for pattern in unwanted_patterns:
             clean_output = re.sub(pattern, '', clean_output, flags=re.MULTILINE)
-        
+
         # Remove trailing whitespace but KEEP newlines
         clean_output = clean_output.rstrip(' \t')
-        
+
         # If it's now empty or just whitespace, return empty string
         if not clean_output.strip():
             return ""
-            
+
         return clean_output
 
     def process_buffer(self):
@@ -190,14 +188,14 @@ class MeshellService:
         with self.buffer_lock:
             if not self.message_buffer:
                 return
-                
+
             # Check if we have a full message (200 bytes or more, or CR/LF)
             message_to_send = ""
             remaining_buffer = ""
-            
+
             # Split by lines to check for line endings
             lines = self.message_buffer.split('\n')
-            
+
             if len(self.message_buffer) >= 200:
                 # Send up to 200 bytes
                 message_to_send = self.message_buffer[:200]
@@ -222,11 +220,11 @@ class MeshellService:
                 else:
                     # Keep for now
                     return
-                    
+
             if message_to_send:
                 # Clean up message for sending - BUT KEEP newlines
                 message_to_send = message_to_send.rstrip('\r')  # Only remove \r, keep \n
-                
+
                 print(f"Sending terminal output: {repr(message_to_send)}")
                 # Send to node
                 if self.interface:
@@ -236,7 +234,7 @@ class MeshellService:
                         print(f"Failed to send message: {e}")
                 else:
                     print("ERROR: Interface not connected, cannot send message")
-                    
+
             self.message_buffer = remaining_buffer
 
     def handle_terminal_input(self):
@@ -252,11 +250,11 @@ class MeshellService:
                             self.last_command = data.strip()
                         else:
                             self.last_command = data.strip('\n')
-                        
+
                         os.write(self.terminal_master, data.encode('utf-8'))
                 except queue.Empty:
                     pass
-                    
+
                 time.sleep(0.01)  # Small delay to prevent busy waiting
             except Exception as e:
                 print(f"Error handling terminal input: {e}")
@@ -284,7 +282,7 @@ class MeshellService:
                             message = payload.decode('utf-8', errors='ignore')
                     else:
                         message = str(payload)
-                
+
                 if message:
                     sender_node_id = packet.get('from', 'unknown')
                     # Check if the sender is the authorized node (either format)
@@ -300,10 +298,10 @@ class MeshellService:
                                 sender_as_decimal = None
                         else:
                             sender_as_decimal = None
-                    
+
                     if sender_as_decimal == self.authorized_node_decimal:
                         print(f"IN: Command from node {sender_node_id}: {message}")
-                        
+
                         # Add CR if not present and send to terminal
                         if not message.endswith('\n'):
                             message += '\n'
@@ -317,12 +315,12 @@ class MeshellService:
             # If no destination specified, use the configured node ID
             if destination_id is None:
                 destination_id = self.node_id
-                
+
             # Make sure message is not too long (200 bytes max)
             if len(message) > 200:
                 message = message[:200]
                 print("Message truncated to 200 characters")
-            
+
             # Send the message via Meshtastic
             if self.interface:
                 print(f"OUT: Sending to node {destination_id}: {repr(message)}")
@@ -337,21 +335,21 @@ class MeshellService:
         if not self.connect():
             print("Failed to connect to Meshtastic device")
             return
-            
+
         if not self.create_terminal():
             print("Failed to create terminal")
             return
-            
+
         # Register the callback for incoming messages
         pub.subscribe(self.on_message_received, "meshtastic.receive")
         print("Service started. Waiting for messages...")
 
         self.running = True
-        
+
         # Start terminal reading thread
         self.terminal_thread = threading.Thread(target=self.read_terminal_output, daemon=True)
         self.terminal_thread.start()
-        
+
         # Start terminal input handler thread
         input_thread = threading.Thread(target=self.handle_terminal_input, daemon=True)
         input_thread.start()
@@ -367,7 +365,7 @@ class MeshellService:
     def stop(self):
         """Stop the service."""
         self.running = False
-        
+
         # Cleanup terminal
         if self.terminal_process:
             try:
@@ -377,14 +375,14 @@ class MeshellService:
                 self.terminal_process.kill()
             except Exception as e:
                 print(f"Error terminating terminal process: {e}")
-        
+
         # Close terminal file descriptors
         if self.terminal_master:
             try:
                 os.close(self.terminal_master)
             except Exception as e:
                 print(f"Error closing terminal master: {e}")
-        
+
         if self.interface:
             self.interface.close()
         print("Service stopped")
@@ -394,9 +392,9 @@ def main():
     parser.add_argument('--port', required=True, help='Serial port for Meshtastic (e.g., /dev/ACM0)')
     parser.add_argument('--node', required=True, help='Remote node ID')
     parser.add_argument('--key', required=True, help='Remote node public key')
-    
+
     args = parser.parse_args()
-    
+
     # Create and start the service
     service = MeshellService(args.port, args.node, args.key)
     service.start()
