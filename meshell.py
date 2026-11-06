@@ -18,6 +18,7 @@ from meshtastic.serial_interface import SerialInterface
 from meshtastic import mesh_pb2, node
 import signal
 import errno
+import re
 
 class MeshellService:
     def __init__(self, port, node_id, public_key):
@@ -41,6 +42,9 @@ class MeshellService:
         self.last_output_time = time.time()
         self.message_buffer = ""
         self.buffer_lock = threading.Lock()
+        self.last_command = ""
+        self.prompt_pattern = re.compile(r'\x1b\[[0-9;]*m')  # ANSI escape sequences
+        self.shell_prompt = None
 
     def parse_node_id(self, node_id_str):
         """Parse node ID, handling both decimal and hex formats."""
@@ -64,15 +68,26 @@ class MeshellService:
             # Create a pty pair
             self.terminal_master, self.terminal_slave = pty.openpty()
             
-            # Start bash with environment that suppresses prompt
+            # Start bash with environment that suppresses prompt and unwanted output
             env = os.environ.copy()
-            env['PS1'] = ''  # Empty prompt
-            env['PS2'] = ''  # Empty continuation prompt
-            env['PROMPT_COMMAND'] = ''  # No prompt command
+            # Set a very minimal environment to avoid prompt and shell features
+            env.update({
+                'PS1': '',              # Empty primary prompt
+                'PS2': '',              # Empty continuation prompt  
+                'PROMPT_COMMAND': '',   # No prompt command
+                'HISTFILE': '/dev/null',  # Disable history file
+                'HISTSIZE': '0',        # Disable history size
+                'TERM': 'dumb',         # Use dumb terminal to avoid escape sequences
+                'SHELL': '/bin/bash',
+                'BASH_ENV': '/dev/null',  # Prevent loading of .bashrc files
+                'ENV': '/dev/null',     # Prevent loading of environment files
+                'HOME': os.environ.get('HOME', '/tmp'),  # Set a safe home
+                'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'  # Minimal path
+            })
             
-            # Start bash in the slave side with clean environment
+            # Start bash with clean environment and minimal options
             self.terminal_process = subprocess.Popen(
-                ['/bin/bash', '-i'],  # Interactive bash
+                ['/bin/bash', '-i', '-c', 'PS1=""; PS2=""; PROMPT_COMMAND=""; HISTFILE="/dev/null"; HISTSIZE="0"; exec bash'],  # Use -c to execute a clean bash
                 stdin=self.terminal_slave,
                 stdout=self.terminal_slave,
                 stderr=self.terminal_slave,
@@ -114,12 +129,17 @@ class MeshellService:
                     data = os.read(self.terminal_master, 1024)
                     if data:
                         decoded_data = data.decode('utf-8', errors='ignore')
-                        with self.buffer_lock:
-                            self.message_buffer += decoded_data
-                            self.last_output_time = time.time()
+                        
+                        # Filter out unwanted messages (shell startup, agent messages, etc)
+                        filtered_data = self.filter_output(decoded_data)
+                        
+                        if filtered_data:
+                            with self.buffer_lock:
+                                self.message_buffer += filtered_data
+                                self.last_output_time = time.time()
                             
-                        # Process the buffer to send messages when needed
-                        self.process_buffer()
+                            # Process the buffer to send messages when needed
+                            self.process_buffer()
                 else:
                     # Check if timeout has occurred for buffered data
                     if self.message_buffer and (time.time() - self.last_output_time) > 2:
@@ -132,6 +152,38 @@ class MeshellService:
             except Exception as e:
                 print(f"Unexpected error in terminal reading: {e}")
                 break
+
+    def filter_output(self, output):
+        """Filter out unwanted output like prompts, shell startup messages, etc."""
+        # Remove ANSI escape sequences (they're mostly for terminal formatting)
+        clean_output = self.prompt_pattern.sub('', output)
+        
+        # Filter out common unwanted messages
+        unwanted_patterns = [
+            r'^Agent pid \d+\r\n$',  # Agent pid messages
+            r'^Identity added:.*\r\n$',  # SSH identity messages
+            r'^\s*\r\n$',  # Empty lines
+            r'^\x1b\[[0-9;]*m$',  # Just escape sequences
+            r'^\x1b\]0;.*\x07.*\r\n$',  # Title sequences
+            r'^\x1b\[[0-9;]*m$',  # Any remaining ANSI sequences
+        ]
+        
+        # Check if output matches last command (should be filtered out)
+        if self.last_command and clean_output.strip() == self.last_command.strip():
+            return ""
+            
+        # Filter out the patterns
+        for pattern in unwanted_patterns:
+            clean_output = re.sub(pattern, '', clean_output, flags=re.MULTILINE)
+        
+        # Remove trailing whitespace
+        clean_output = clean_output.rstrip()
+        
+        # If it's now empty or just whitespace, return empty string
+        if not clean_output.strip():
+            return ""
+            
+        return clean_output
 
     def process_buffer(self):
         """Process the buffer and send data when appropriate."""
@@ -197,6 +249,12 @@ class MeshellService:
                 try:
                     data = self.terminal_input_queue.get_nowait()
                     if data:
+                        # Store the last command for filtering
+                        if data.strip() and not data.strip().endswith('\n'):
+                            self.last_command = data.strip()
+                        else:
+                            self.last_command = data.strip('\n')
+                        
                         os.write(self.terminal_master, data.encode('utf-8'))
                 except queue.Empty:
                     pass
