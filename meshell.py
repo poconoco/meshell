@@ -44,7 +44,6 @@ class MeshellService:
         self.buffer_lock = threading.Lock()
         self.last_command = ""
         self.prompt_pattern = re.compile(r'\x1b\[[0-9;]*m')  # ANSI escape sequences
-        self.shell_prompt = None
 
     def parse_node_id(self, node_id_str):
         """Parse node ID, handling both decimal and hex formats."""
@@ -85,9 +84,9 @@ class MeshellService:
                 'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'  # Minimal path
             })
             
-            # Start bash with clean environment and minimal options
+            # Start bash with clean environment - fix the argument order
             self.terminal_process = subprocess.Popen(
-                ['/bin/bash', '-i', '-c', 'PS1=""; PS2=""; PROMPT_COMMAND=""; HISTFILE="/dev/null"; HISTSIZE="0"; exec bash'],  # Use -c to execute a clean bash
+                ['/bin/bash', '-i', '-c', 'PS1=""; PS2=""; PROMPT_COMMAND=""; HISTFILE="/dev/null"; HISTSIZE="0"; exec bash'],
                 stdin=self.terminal_slave,
                 stdout=self.terminal_slave,
                 stderr=self.terminal_slave,
@@ -166,6 +165,7 @@ class MeshellService:
             r'^\x1b\[[0-9;]*m$',  # Just escape sequences
             r'^\x1b\]0;.*\x07.*\r\n$',  # Title sequences
             r'^\x1b\[[0-9;]*m$',  # Any remaining ANSI sequences
+            r'^\x1b\[[0-9;]*m.*\x1b\[[0-9;]*m$',  # Complex sequences
         ]
         
         # Check if output matches last command (should be filtered out)
@@ -176,8 +176,8 @@ class MeshellService:
         for pattern in unwanted_patterns:
             clean_output = re.sub(pattern, '', clean_output, flags=re.MULTILINE)
         
-        # Remove trailing whitespace
-        clean_output = clean_output.rstrip()
+        # Remove trailing whitespace but KEEP newlines
+        clean_output = clean_output.rstrip(' \t')
         
         # If it's now empty or just whitespace, return empty string
         if not clean_output.strip():
@@ -224,10 +224,8 @@ class MeshellService:
                     return
                     
             if message_to_send:
-                # Clean up message for sending
-                message_to_send = message_to_send.rstrip('\r\n')
-                if not message_to_send.endswith('\r\n'):
-                    message_to_send += '\r\n'
+                # Clean up message for sending - BUT KEEP newlines
+                message_to_send = message_to_send.rstrip('\r')  # Only remove \r, keep \n
                 
                 print(f"Sending terminal output: {repr(message_to_send)}")
                 # Send to node
