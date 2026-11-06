@@ -13,6 +13,7 @@ from meshtastic.serial_interface import SerialInterface
 from meshtastic import mesh_pb2, node
 import threading
 import queue
+import base64
 
 def run_command_in_terminal(command):
     """Execute a command in a virtual terminal and return the output."""
@@ -65,6 +66,9 @@ class MeshellService:
         self.public_key = public_key
         self.interface = None
         self.running = False
+        # Store both decimal and hex representations for comparison
+        self.authorized_node_decimal = self.node_id
+        self.authorized_node_hex = f"!{self.node_id:08x}"
         
     def connect(self):
         """Connect to the Meshtastic node."""
@@ -105,17 +109,30 @@ class MeshellService:
                 
                 if message:
                     sender_node_id = packet.get('from', 'unknown')
-                    print(f"IN: Command from node {sender_node_id}: {message}")
+                    # Check if the sender is the authorized node (either format)
+                    # Convert the sender to decimal for comparison if needed
+                    try:
+                        sender_as_decimal = int(sender_node_id)
+                    except:
+                        # If it's in hex format, convert to decimal
+                        if sender_node_id.startswith('!'):
+                            try:
+                                sender_as_decimal = int(sender_node_id[1:], 16)
+                            except:
+                                sender_as_decimal = None
+                        else:
+                            sender_as_decimal = None
                     
-                    # Execute the command and get output
-                    output = run_command_in_terminal(message)
-                    
-                    # Send the output back to the original sender node
-                    # Use the 'from' field to identify the sender node
-                    if sender_node_id:
+                    if sender_as_decimal == self.authorized_node_decimal:
+                        print(f"IN: Command from node {sender_node_id}: {message}")
+                        
+                        # Execute the command and get output
+                        output = run_command_in_terminal(message)
+                        
+                        # Send the output back to the original sender node
                         self.send_text_message(output, sender_node_id)
                     else:
-                        print("ERROR: No sender node ID found in packet")
+                        print(f"IGNORE: Command from unauthorized node {sender_node_id}: {message}")
     
     def send_text_message(self, message, destination_id=None):
         """Send a text message back to the specified node."""
