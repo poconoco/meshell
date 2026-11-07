@@ -23,12 +23,14 @@ import re
 # Configuration constants
 MAX_MESSAGE_LENGTH = 200
 TERMINAL_TIMEOUT = 2.0
+SEND_DELAY_SECONDS = 3.0
+MESSAGE_QUEUE_MAXSIZE = 25
 FILTERED_OUTPUT_PATTERNS = [
     r'^\s*\r\n$',
-    r'^\x1b\[[0-9;]*m$',
+    r'^\x1b\[0-9;]*m$',
     r'^\x1b\]0;.*\x07.*\r\n$',
-    r'^\x1b\[[0-9;]*m$',
-    r'^\x1b\[[0-9;]*m.*\x1b\[[0-9;]*m$',
+    r'^\x1b\[0-9;]*m$',
+    r'^\x1b\[0-9;]*m.*\x1b\[0-9;]*m$',
     r'^\x1b\]133;P.*\x07$',
 ]
 
@@ -69,6 +71,10 @@ class MeshellService:
         self.message_buffer = ""
         self.last_command = ""
         self.prompt_pattern = re.compile(r'\x1b\[[0-9;]*m')  # ANSI escape sequences
+        # Message queue for outgoing messages
+        self.message_queue = queue.Queue(maxsize=MESSAGE_QUEUE_MAXSIZE)
+        self.message_sender_thread = None
+        self.message_send_lock = threading.Lock()
 
     def parse_node_id(self, node_id_str):
         """Parse node ID, handling both decimal and hex formats."""
@@ -231,12 +237,10 @@ class MeshellService:
                 message_to_send = message_to_send.rstrip('\r')  # Only remove \r, keep \n
 
                 print(f"Sending terminal output: {repr(message_to_send)}")
-                # Send to node
+                # Add to message queue instead of sending directly
                 if self.interface:
-                    try:
-                        self.interface.sendText(message_to_send, destinationId=self.authorized_node_decimal)
-                    except Exception as e:
-                        print(f"Failed to send message: {e}")
+                    # Send to node using queue with proper delay
+                    self.message_queue.put((message_to_send, self.authorized_node_decimal))
                 else:
                     print("ERROR: Interface not connected, cannot send message")
 
@@ -317,23 +321,10 @@ class MeshellService:
     def send_text_message(self, message, destination_id=None):
         """Send a text message back to the specified node."""
         try:
-            # If no destination specified, use the configured node ID
-            if destination_id is None:
-                destination_id = self.node_id
-
-            # Make sure message is not too long (200 bytes max)
-            if len(message) > MAX_MESSAGE_LENGTH:
-                message = message[:MAX_MESSAGE_LENGTH]
-                print("Message truncated to 200 characters")
-
-            # Send the message via Meshtastic
-            if self.interface:
-                print(f"OUT: Sending to node {destination_id}: {repr(message)}")
-                self.interface.sendText(message, destinationId=destination_id)
-            else:
-                print("ERROR: Interface not connected, cannot send message")
+            # Add to message queue instead of sending directly
+            self.message_queue.put((message, destination_id))
         except Exception as e:
-            print(f"Failed to send message: {e}")
+            print(f"Failed to queue message: {e}")
 
     def start(self):
         """Start the service."""
@@ -355,6 +346,10 @@ class MeshellService:
         self.terminal_thread = threading.Thread(target=self.read_terminal_output, daemon=True)
         self.terminal_thread.start()
 
+        # Start message sender thread
+        self.message_sender_thread = threading.Thread(target=self.message_sender_loop, daemon=True)
+        self.message_sender_thread.start()
+
         # Start terminal input handler thread
         input_thread = threading.Thread(target=self.handle_terminal_input, daemon=True)
         input_thread.start()
@@ -367,9 +362,72 @@ class MeshellService:
             print("Stopping service...")
             self.stop()
 
+    def message_sender_loop(self):
+        """Loop to send messages from the queue with proper delays."""
+        while self.running:
+            try:
+                # Wait for a message in the queue
+                message_data = self.message_queue.get(timeout=1.0)
+                
+                # message_data is a tuple of (message, destination_id)
+                message, destination_id = message_data
+                
+                # Send the message with delay
+                self.send_text_message_with_delay(message, destination_id)
+                
+                # Mark task as done
+                try:
+                    self.message_queue.task_done()
+                except ValueError:
+                    # Queue was cleared during shutdown
+                    pass
+                
+            except queue.Empty:
+                # No messages in queue, continue loop
+                continue
+            except Exception as e:
+                print(f"Error in message sender loop: {e}")
+                time.sleep(0.1)  # Small delay to prevent busy looping
+
+    def send_text_message_with_delay(self, message, destination_id=None):
+        """Send a text message with a delay between sends."""
+        try:
+            # If no destination specified, use the configured node ID
+            if destination_id is None:
+                destination_id = self.node_id
+
+            # Make sure message is not too long (200 bytes max)
+            if len(message) > MAX_MESSAGE_LENGTH:
+                message = message[:MAX_MESSAGE_LENGTH]
+                print("Message truncated to 200 characters")
+
+            # Send the message via Meshtastic
+            if self.interface:
+                print(f"OUT: Sending to node {destination_id}: {repr(message)}")
+                self.interface.sendText(message, destinationId=destination_id)
+            else:
+                print("ERROR: Interface not connected, cannot send message")
+                
+            # Wait before sending next message
+            time.sleep(SEND_DELAY_SECONDS)
+            
+        except Exception as e:
+            print(f"Failed to send message: {e}")
+
     def stop(self):
         """Stop the service."""
         self.running = False
+
+        # Clear message queue on shutdown and wait for processing
+        if self.message_sender_thread:
+            try:
+                # Clear the queue
+                with self.message_queue.mutex:
+                    self.message_queue.queue.clear()
+                # Wait for any currently processing messages to finish
+                self.message_queue.join()  # Wait for all queued messages to be processed
+            except Exception:
+                pass  # Ignore errors if queue processing fails
 
         # Cleanup terminal
         if self.terminal_process:
