@@ -25,14 +25,6 @@ MAX_MESSAGE_LENGTH = 200
 TERMINAL_TIMEOUT = 2.0
 SEND_DELAY_SECONDS = 3.0
 MESSAGE_QUEUE_MAXSIZE = 25
-FILTERED_OUTPUT_PATTERNS = [
-    r'^\s*\r\n$',
-    r'^\x1b\[0-9;]*m$',
-    r'^\x1b\]0;.*\x07.*\r\n$',
-    r'^\x1b\[0-9;]*m$',
-    r'^\x1b\[0-9;]*m.*\x1b\[0-9;]*m$',
-    r'^\x1b\]133;P.*\x07$',
-]
 
 # Terminal environment configuration
 TERMINAL_ENV_VARS = {
@@ -70,7 +62,6 @@ class MeshellService:
         self.last_output_time = time.time()
         self.message_buffer = ""
         self.last_command = ""
-        self.prompt_pattern = re.compile(r'\x1b\[[0-9;]*m')  # ANSI escape sequences
         # Message queue for outgoing messages
         self.message_queue = queue.Queue(maxsize=MESSAGE_QUEUE_MAXSIZE)
         self.message_sender_thread = None
@@ -173,26 +164,18 @@ class MeshellService:
                 break
 
     def filter_output(self, output):
-        """Filter out unwanted output like prompts, shell startup messages, etc."""
-        # Remove ANSI escape sequences (they're mostly for terminal formatting)
-        clean_output = self.prompt_pattern.sub('', output)
-
         # Check if output matches last command (should be filtered out)
-        if self.last_command and clean_output.strip() == self.last_command.strip():
+        if self.last_command and output.strip() == self.last_command.strip():
             return ""
-
-        # Filter out common unwanted messages
-        for pattern in FILTERED_OUTPUT_PATTERNS:
-            clean_output = re.sub(pattern, '', clean_output, flags=re.MULTILINE)
 
         # Remove trailing whitespace but KEEP newlines
-        clean_output = clean_output.rstrip(' \t')
+        output = output.rstrip(' \t')
 
         # If it's now empty or just whitespace, return empty string
-        if not clean_output.strip():
+        if not output.strip():
             return ""
 
-        return clean_output
+        return output
 
     def process_buffer(self):
         """Process the buffer and send data when appropriate."""
