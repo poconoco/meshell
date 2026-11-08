@@ -291,15 +291,50 @@ class MeshellService:
                         else:
                             sender_as_decimal = None
 
-                    if sender_as_decimal == self.authorized_node_decimal:
-                        print(f"IN: Command from node {sender_node_id}: {message}")
-
-                        # Add CR if not present and send to terminal
-                        if not message.endswith('\n'):
-                            message += '\n'
-                        self.terminal_input_queue.put(message)
-                    else:
+                    # First check node ID (faster check)
+                    if sender_as_decimal != self.authorized_node_decimal:
                         print(f"IGNORE: Command from unauthorized node {sender_node_id}: {message}")
+                        return
+
+                    # Then check public key if present
+                    sender_public_key = packet.get('public_key', None)
+                    if sender_public_key and self.public_key:
+                        # Convert the public key to bytes for comparison if needed
+                        # The public key in the packet is already bytes (32 bytes for X25519)
+                        if isinstance(sender_public_key, str):
+                            try:
+                                # If it's hex string, decode it
+                                sender_public_key_bytes = bytes.fromhex(sender_public_key)
+                            except:
+                                sender_public_key_bytes = None
+                        elif isinstance(sender_public_key, bytes):
+                            sender_public_key_bytes = sender_public_key
+                        else:
+                            sender_public_key_bytes = None
+                        
+                        # Convert our configured public key to bytes for comparison
+                        if isinstance(self.public_key, str):
+                            try:
+                                configured_public_key_bytes = bytes.fromhex(self.public_key)
+                            except:
+                                configured_public_key_bytes = None
+                        elif isinstance(self.public_key, bytes):
+                            configured_public_key_bytes = self.public_key
+                        else:
+                            configured_public_key_bytes = None
+                        
+                        # Check if public keys match
+                        if sender_public_key_bytes and configured_public_key_bytes:
+                            if sender_public_key_bytes != configured_public_key_bytes:
+                                print(f"IGNORE: Command from node {sender_node_id} with mismatched public key")
+                                return
+                    
+                    print(f"IN: Command from node {sender_node_id}: {message}")
+
+                    # Add CR if not present and send to terminal
+                    if not message.endswith('\n'):
+                        message += '\n'
+                    self.terminal_input_queue.put(message)
 
     def send_text_message(self, message, destination_id=None):
         """Send a text message back to the specified node."""
