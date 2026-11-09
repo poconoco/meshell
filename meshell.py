@@ -253,87 +253,91 @@ class MeshellService:
 
     def on_message_received(self, packet):
         """Handle incoming messages from Meshtastic."""
-        # Check if this is a TEXT_MESSAGE_APP packet
-        if 'decoded' in packet:
-            decoded = packet['decoded']
-            # Some versions use 'portnum', others use 'port'
-            port = decoded.get('portnum') or decoded.get('port')
-            if port == 'TEXT_MESSAGE_APP':
-                # Get the message content
-                message = None
-                if 'text' in decoded:
-                    message = decoded['text']
-                elif 'payload' in decoded:
-                    # Try to decode payload if text not present
-                    payload = decoded['payload']
-                    if isinstance(payload, bytes):
+        try:
+            # Check if this is a TEXT_MESSAGE_APP packet
+            if 'decoded' in packet:
+                decoded = packet['decoded']
+                # Some versions use 'portnum', others use 'port'
+                port = decoded.get('portnum') or decoded.get('port')
+                if port == 'TEXT_MESSAGE_APP':
+                    # Get the message content
+                    message = None
+                    if 'text' in decoded:
+                        message = decoded['text']
+                    elif 'payload' in decoded:
+                        # Try to decode payload if text not present
+                        payload = decoded['payload']
+                        if isinstance(payload, bytes):
+                            try:
+                                message = payload.decode('utf-8')
+                            except:
+                                message = payload.decode('utf-8', errors='ignore')
+                        else:
+                            message = str(payload)
+
+                    if message:
+                        sender_node_id = packet.get('from', 'unknown')
+                        # Check if the sender is the authorized node (either format)
+                        # Convert the sender to decimal for comparison if needed
                         try:
-                            message = payload.decode('utf-8')
+                            sender_as_decimal = int(sender_node_id)
                         except:
-                            message = payload.decode('utf-8', errors='ignore')
-                    else:
-                        message = str(payload)
-
-                if message:
-                    sender_node_id = packet.get('from', 'unknown')
-                    # Check if the sender is the authorized node (either format)
-                    # Convert the sender to decimal for comparison if needed
-                    try:
-                        sender_as_decimal = int(sender_node_id)
-                    except:
-                        # If it's in hex format, convert to decimal
-                        if sender_node_id.startswith('!'):
-                            try:
-                                sender_as_decimal = int(sender_node_id[1:], 16)
-                            except:
+                            # If it's in hex format, convert to decimal
+                            if sender_node_id.startswith('!'):
+                                try:
+                                    sender_as_decimal = int(sender_node_id[1:], 16)
+                                except:
+                                    sender_as_decimal = None
+                            else:
                                 sender_as_decimal = None
-                        else:
-                            sender_as_decimal = None
 
-                    # First check node ID (faster check)
-                    if sender_as_decimal != self.authorized_node_decimal:
-                        print(f"IGNORE: Command from unauthorized node {sender_node_id}: {message}")
-                        return
+                        # First check node ID (faster check)
+                        if sender_as_decimal != self.authorized_node_decimal:
+                            print(f"IGNORE: Command from unauthorized node {sender_node_id}: {message}")
+                            return
 
-                    # Then check public key if present
-                    sender_public_key = packet.get('public_key', None)
-                    if sender_public_key and self.public_key:
-                        # Convert the public key to bytes for comparison if needed
-                        # The public key in the packet is already bytes (32 bytes for X25519)
-                        if isinstance(sender_public_key, str):
-                            try:
-                                # If it's hex string, decode it
-                                sender_public_key_bytes = bytes.fromhex(sender_public_key)
-                            except:
+                        # Then check public key if present
+                        sender_public_key = packet.get('public_key', None)
+                        if sender_public_key and self.public_key:
+                            # Convert the public key to bytes for comparison if needed
+                            # The public key in the packet is already bytes (32 bytes for X25519)
+                            if isinstance(sender_public_key, str):
+                                try:
+                                    # If it's hex string, decode it
+                                    sender_public_key_bytes = bytes.fromhex(sender_public_key)
+                                except:
+                                    sender_public_key_bytes = None
+                            elif isinstance(sender_public_key, bytes):
+                                sender_public_key_bytes = sender_public_key
+                            else:
                                 sender_public_key_bytes = None
-                        elif isinstance(sender_public_key, bytes):
-                            sender_public_key_bytes = sender_public_key
-                        else:
-                            sender_public_key_bytes = None
-                        
-                        # Convert our configured public key to bytes for comparison
-                        if isinstance(self.public_key, str):
-                            try:
-                                configured_public_key_bytes = bytes.fromhex(self.public_key)
-                            except:
+                            
+                            # Convert our configured public key to bytes for comparison
+                            if isinstance(self.public_key, str):
+                                try:
+                                    configured_public_key_bytes = bytes.fromhex(self.public_key)
+                                except:
+                                    configured_public_key_bytes = None
+                            elif isinstance(self.public_key, bytes):
+                                configured_public_key_bytes = self.public_key
+                            else:
                                 configured_public_key_bytes = None
-                        elif isinstance(self.public_key, bytes):
-                            configured_public_key_bytes = self.public_key
-                        else:
-                            configured_public_key_bytes = None
-                        
-                        # Check if public keys match
-                        if sender_public_key_bytes and configured_public_key_bytes:
-                            if sender_public_key_bytes != configured_public_key_bytes:
-                                print(f"IGNORE: Command from node {sender_node_id} with mismatched public key")
-                                return
-                    
-                    print(f"IN: Command from node {sender_node_id}: {message}")
+                            
+                            # Check if public keys match
+                            if sender_public_key_bytes and configured_public_key_bytes:
+                                if sender_public_key_bytes != configured_public_key_bytes:
+                                    print(f"IGNORE: Command from node {sender_node_id} with mismatched public key")
+                                    return
+                            
+                        print(f"IN: Command from node {sender_node_id}: {message}")
 
-                    # Add CR if not present and send to terminal
-                    if not message.endswith('\n'):
-                        message += '\n'
-                    self.terminal_input_queue.put(message)
+                        # Add CR if not present and send to terminal
+                        if not message.endswith('\n'):
+                            message += '\n'
+                        self.terminal_input_queue.put(message)
+        except Exception as e:
+            print(f"Error processing message: {e}")
+            # Don't let message processing errors crash the service
 
     def start(self):
         """Start the service."""
