@@ -51,7 +51,6 @@ class MeshellService:
         self.terminal_master = None
         self.terminal_slave = None
         self.terminal_process = None
-        self.terminal_output_queue = queue.Queue()
         self.terminal_input_queue = queue.Queue()
         self.terminal_thread = None
         self.output_buffer = ""
@@ -336,14 +335,6 @@ class MeshellService:
                         message += '\n'
                     self.terminal_input_queue.put(message)
 
-    def send_text_message(self, message, destination_id=None):
-        """Send a text message back to the specified node."""
-        try:
-            # Add to message queue instead of sending directly
-            self.message_queue.put((message, destination_id))
-        except Exception as e:
-            print(f"Failed to queue message: {e}")
-
     def start(self):
         """Start the service."""
         if not self.connect():
@@ -361,16 +352,16 @@ class MeshellService:
         self.running = True
 
         # Start terminal reading thread
-        self.terminal_thread = threading.Thread(target=self.read_terminal_output, daemon=True)
+        self.terminal_thread = threading.Thread(target=self.read_terminal_output)
         self.terminal_thread.start()
 
         # Start message sender thread
-        self.message_sender_thread = threading.Thread(target=self.message_sender_loop, daemon=True)
+        self.message_sender_thread = threading.Thread(target=self.message_sender_loop)
         self.message_sender_thread.start()
 
         # Start terminal input handler thread
-        input_thread = threading.Thread(target=self.handle_terminal_input, daemon=True)
-        input_thread.start()
+        self.input_thread = threading.Thread(target=self.handle_terminal_input)
+        self.input_thread.start()
 
         try:
             # Keep the service running
@@ -382,7 +373,7 @@ class MeshellService:
 
     def message_sender_loop(self):
         """Loop to send messages from the queue with proper delays."""
-        while self.running:
+        while self.running or not self.message_queue.empty():
             try:
                 # Wait for a message in the queue
                 message_data = self.message_queue.get(timeout=1.0)
@@ -426,7 +417,7 @@ class MeshellService:
             else:
                 print("ERROR: Interface not connected, cannot send message")
                 
-            # Wait before sending next message
+            # Timeout before sending next message
             time.sleep(SEND_DELAY_SECONDS)
             
         except Exception as e:
@@ -434,24 +425,37 @@ class MeshellService:
 
     def stop(self):
         """Stop the service."""
+        # Notify all threads that they should stop looping
         self.running = False
 
-        # Clear message queue on shutdown and wait for processing
-        if self.message_sender_thread:
-            try:
-                # Clear the queue
-                with self.message_queue.mutex:
-                    self.message_queue.queue.clear()
-                # Wait for any currently processing messages to finish
-                self.message_queue.join()  # Wait for all queued messages to be processed
-            except Exception:
-                pass  # Ignore errors if queue processing fails
+        # Clear queues
+        print("Clearing queues...")
+        try:
+            with self.terminal_input_queue.mutex:
+                self.terminal_input_queue.queue.clear()
+            with self.message_queue.mutex:
+                self.message_queue.queue.clear()
+        except Exception:
+            pass  # Ignore errors if queue processing fails
+
+        # Wait for all threads to finish gracefully
+        threads_to_join = [
+            self.terminal_thread,
+            self.message_sender_thread,
+            self.input_thread
+        ]
+
+        print("Joining threads...")
+        for thread in threads_to_join:
+            if thread and thread.is_alive():
+                thread.join(timeout=5)  # Wait up to 2 seconds for each thread
 
         # Cleanup terminal
+        print("Shutting down virtual terminal...")
         if self.terminal_process:
             try:
                 self.terminal_process.terminate()
-                self.terminal_process.wait(timeout=5)
+                self.terminal_process.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 self.terminal_process.kill()
             except Exception as e:
@@ -464,6 +468,7 @@ class MeshellService:
             except Exception as e:
                 print(f"Error closing terminal master: {e}")
 
+        print("Closing Meshtastic interface...")
         if self.interface:
             self.interface.close()
         print("Service stopped")
