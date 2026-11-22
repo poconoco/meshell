@@ -44,7 +44,9 @@ class MeshellService:
     def __init__(self, port, node_id, public_key):
         self.port = port
         self.node_id = self.parse_node_id(node_id)
-        self.public_key = public_key
+        # Fail closed: an unusable configured key must never mean "skip the check".
+        # Invalid input becomes a non-matching 32-byte sentinel instead of None.
+        self.public_key = self.parse_public_key(public_key) or bytes(32)
         self.interface = None
         self.running = False
         self.terminal_pid = None
@@ -81,6 +83,39 @@ class MeshellService:
                 return int(node_id_str, 16)
             except ValueError:
                 return None
+
+    def parse_public_key(self, public_key_str):
+        """Parse the configured public key into raw bytes.
+
+        Accepts hex (with optional spaces/colons/'0x' prefix) or base64.
+        Returns exactly 32 bytes (X25519), or None if invalid.
+        """
+        if not public_key_str:
+            return None
+
+        s = public_key_str.strip()
+        if s.startswith('0x'):
+            s = s[2:]
+        cleaned = re.sub(r'[\s:]', '', s)
+
+        # Try hex first (64 hex chars = 32 bytes)
+        try:
+            key_bytes = bytes.fromhex(cleaned)
+            if len(key_bytes) == 32:
+                return key_bytes
+        except ValueError:
+            pass
+
+        # Fall back to base64 (with or without padding)
+        try:
+            padded = cleaned + '=' * (-len(cleaned) % 4)
+            key_bytes = base64.b64decode(padded, validate=True)
+            if len(key_bytes) == 32:
+                return key_bytes
+        except Exception:
+            pass
+
+        return None
 
     def create_terminal(self):
         """Create a pseudo-terminal for shell session."""
@@ -296,39 +331,30 @@ class MeshellService:
                             print(f"IGNORE: Command from unauthorized node {sender_node_id}: {message}")
                             return
 
-                        # Then check public key if present
+                        # Public key check is MANDATORY: a null/missing key is never a success.
                         sender_public_key = packet.get('public_key', None)
-                        if sender_public_key and self.public_key:
-                            # Convert the public key to bytes for comparison if needed
-                            # The public key in the packet is already bytes (32 bytes for X25519)
-                            if isinstance(sender_public_key, str):
-                                try:
-                                    # If it's hex string, decode it
-                                    sender_public_key_bytes = bytes.fromhex(sender_public_key)
-                                except:
-                                    sender_public_key_bytes = None
-                            elif isinstance(sender_public_key, bytes):
-                                sender_public_key_bytes = sender_public_key
-                            else:
+
+                        if isinstance(sender_public_key, str):
+                            try:
+                                # If it's hex string, decode it
+                                sender_public_key_bytes = bytes.fromhex(sender_public_key)
+                            except ValueError:
                                 sender_public_key_bytes = None
-                            
-                            # Convert our configured public key to bytes for comparison
-                            if isinstance(self.public_key, str):
-                                try:
-                                    configured_public_key_bytes = bytes.fromhex(self.public_key)
-                                except:
-                                    configured_public_key_bytes = None
-                            elif isinstance(self.public_key, bytes):
-                                configured_public_key_bytes = self.public_key
-                            else:
-                                configured_public_key_bytes = None
-                            
-                            # Check if public keys match
-                            if sender_public_key_bytes and configured_public_key_bytes:
-                                if sender_public_key_bytes != configured_public_key_bytes:
-                                    print(f"IGNORE: Command from node {sender_node_id} with mismatched public key")
-                                    return
-                            
+                        elif isinstance(sender_public_key, (bytes, bytearray)):
+                            sender_public_key_bytes = bytes(sender_public_key)
+                        else:
+                            sender_public_key_bytes = None
+
+                        if sender_public_key_bytes is None or len(sender_public_key_bytes) != 32:
+                            print(f"IGNORE: Command from node {sender_node_id} with missing/invalid public key")
+                            return
+
+                        # Configured key was validated at startup; the sentinel fallback
+                        # guarantees this comparison can never be skipped.
+                        if sender_public_key_bytes != self.public_key:
+                            print(f"IGNORE: Command from node {sender_node_id} with mismatched public key")
+                            return
+
                         print(f"IN: Command from node {sender_node_id}: {message}")
 
                         # Add CR if not present and send to terminal
@@ -485,6 +511,17 @@ def main():
     parser.add_argument('--key', required=True, help='Remote node public key')
 
     args = parser.parse_args()
+
+    # Fail fast: a missing/unparseable public key must not run as an open shell.
+    parsed_key = MeshellService.parse_public_key(None, args.key)
+    if parsed_key is None:
+        print("ERROR: --key is required and must be a valid 32-byte public key (hex or base64)")
+        sys.exit(1)
+
+    parsed_node = MeshellService.parse_node_id(None, args.node)
+    if parsed_node is None:
+        print("ERROR: --node is not a valid node ID")
+        sys.exit(1)
 
     # Create and start the service
     service = MeshellService(args.port, args.node, args.key)
