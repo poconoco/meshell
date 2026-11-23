@@ -18,7 +18,8 @@ NODE_DEC = zlib.crc32(KEY) & 0xFFFFFFFF        # nodenum == CRC32(pubkey)
 
 def make_service():
     s = MeshellService.__new__(MeshellService)  # no device needed
-    s.node_id = NODE_DEC
+    s.node_id = NODE_DEC          # remote authorized node (--node)
+    s.my_node_num = 0x3F112FD9    # local radio's own nodenum
     s.public_key = KEY
     s.authorized_node_decimal = NODE_DEC
     s.terminal_input_queue = queue.Queue()
@@ -26,7 +27,7 @@ def make_service():
     return s
 
 
-def pkt(sender_num=NODE_DEC, to=NODE_DEC, pki=True, key_b64=None, key=False,
+def pkt(sender_num=NODE_DEC, to=0x3F112FD9, pki=True, key_b64=None, key=False,
         text="ls", portnum="TEXT_MESSAGE_APP"):
     """Packet dict exactly as meshtastic 2.7 delivers it (camelCase keys,
     publicKey base64). key=False means 'no key field'; key=None injects the

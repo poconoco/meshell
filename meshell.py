@@ -160,6 +160,13 @@ class MeshellService:
                 noProto=False
             )
             print("Connected successfully!")
+            try:
+                if self.interface.myInfo is not None:
+                    self.my_node_num = self.interface.myInfo.my_node_num
+            except Exception:
+                self.my_node_num = None
+            if self.my_node_num is not None:
+                print(f"Local node number: !{self.my_node_num:08x}")
             return True
         except Exception as e:
             print(f"Failed to connect to Meshtastic: {e}")
@@ -339,8 +346,9 @@ class MeshellService:
         accepted; channel/broadcast messages are ignored entirely. Fail closed:
         every missing or mismatched field rejects the message. Returns None on
         success, or the human-readable reason for rejection."""
-        # Must be addressed directly to us (not broadcast).
-        if packet.get('to') != self.node_id:
+        # Must be addressed directly to us (not broadcast). 'to' is compared
+        # against the local radio's own nodenum, not the remote --node.
+        if packet.get('to') != self.my_node_num:
             return f"not a DM to us (to={self.fmt_node(packet.get('to'))})"
 
         # Firmware flags PKI-encrypted DMs.
@@ -387,8 +395,8 @@ class MeshellService:
         Accepts the extra 'interface' kwarg that meshtastic publishes with
         each packet (pubsub rejects unknown kwargs otherwise)."""
         try:
-            # Only direct messages addressed to the local node are considered.
-            if packet.get('to') != self.node_id:
+            # Only direct messages addressed to the local radio are considered.
+            if packet.get('to') != self.my_node_num:
                 # Log broadcasts/channel text messages so public traffic is visible.
                 decoded = packet.get('decoded') or {}
                 port = decoded.get('portnum') or decoded.get('port')
