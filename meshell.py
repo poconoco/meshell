@@ -368,15 +368,15 @@ class MeshellService:
         # spoofing — it just proves the packet's from/key pair is self-consistent.
         expected_nodenum = zlib.crc32(self.public_key) & 0xFFFFFFFF
         if sender_num != expected_nodenum:
-            return (f"unauthorized node {sender_num:#010x} "
-                    f"(whitelisted node is {expected_nodenum:#010x})")
+            return (f"unauthorized node !{sender_num:08x} "
+                    f"(whitelisted node is !{expected_nodenum:08x})")
 
         # Node number must be the CRC32 of the carried key: blocks nodenum
         # spoofing — a real node claiming someone else's nodenum can't produce
         # that nodenum from its own key.
         if not self.nodenum_matches_key(sender_num, sender_key):
-            return (f"key spoofing: node number {sender_num:#010x} != "
-                    f"CRC32(carried key)={zlib.crc32(sender_key) & 0xFFFFFFFF:#010x}")
+            return (f"key spoofing: node number !{sender_num:08x} != "
+                    f"CRC32(carried key)=!{zlib.crc32(sender_key) & 0xFFFFFFFF:08x}")
 
         # Whitelisted nodenum but a different key in the packet.
         if sender_key != self.public_key:
@@ -456,7 +456,7 @@ class MeshellService:
                                   f"(unauthenticated): reason: {auth_reason}: {repr(message)}")
                             return
 
-                        print(f"IN: Command from node {sender_num:#010x}: {message}")
+                        print(f"IN: Command from node !{sender_num:08x} ({sender_num}): {message}")
 
                         # Add CR if not present and send to terminal
                         if not message.endswith('\n'):
@@ -543,7 +543,7 @@ class MeshellService:
 
             # Send the message via Meshtastic
             if self.interface:
-                print(f"OUT: Sending to node {destination_id}: {repr(message)}")
+                print(f"OUT: Sending to node !{destination_id:08x} ({destination_id}): {repr(message)}")
                 self.interface.sendText(message, destinationId=destination_id)
             else:
                 print("ERROR: Interface not connected, cannot send message")
