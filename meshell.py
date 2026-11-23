@@ -298,7 +298,8 @@ class MeshellService:
     @staticmethod
     def nodenum_matches_key(nodenum, key_bytes):
         """Meshtastic node numbers are CRC32 of the public key.
-        A spoofed 'from' with a foreign key fails this check."""
+        Mismatch means the packet's 'from'/key pair is inconsistent (spoofed),
+        not merely that the sender is an unknown node."""
         return zlib.crc32(key_bytes) & 0xFFFFFFFF == nodenum
 
     def lookup_nodedb_key(self, sender_num):
@@ -362,11 +363,22 @@ class MeshellService:
         if sender_key is None:
             return "PKI DM without a valid 32-byte public key in packet"
 
-        # Node number must be the CRC32 of the key: blocks nodenum spoofing.
+        # The configured node must be whitelisted first. A foreign-but-valid
+        # key (CRC32 matches its own nodenum) is simply not authorized, NOT
+        # spoofing — it just proves the packet's from/key pair is self-consistent.
+        expected_nodenum = zlib.crc32(self.public_key) & 0xFFFFFFFF
+        if sender_num != expected_nodenum:
+            return (f"unauthorized node {sender_num:#010x} "
+                    f"(whitelisted node is {expected_nodenum:#010x})")
+
+        # Node number must be the CRC32 of the carried key: blocks nodenum
+        # spoofing — a real node claiming someone else's nodenum can't produce
+        # that nodenum from its own key.
         if not self.nodenum_matches_key(sender_num, sender_key):
             return (f"key spoofing: node number {sender_num:#010x} != "
-                    f"CRC32(key)={zlib.crc32(sender_key) & 0xFFFFFFFF:#010x}")
+                    f"CRC32(carried key)={zlib.crc32(sender_key) & 0xFFFFFFFF:#010x}")
 
+        # Whitelisted nodenum but a different key in the packet.
         if sender_key != self.public_key:
             return (f"public key mismatch (sender key "
                     f"{self.fingerprint(raw_key)}, expected {self.fingerprint(self.public_key)})")
