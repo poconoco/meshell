@@ -19,6 +19,7 @@ from meshtastic import mesh_pb2, node
 import signal
 import errno
 import re
+import zlib
 
 # Configuration constants
 MAX_MESSAGE_LENGTH = 200
@@ -48,6 +49,7 @@ class MeshellService:
         # Invalid input becomes a non-matching 32-byte sentinel instead of None.
         self.public_key = self.parse_public_key(public_key) or bytes(32)
         self.interface = None
+        self.my_node_num = None  # local radio's own nodenum, filled after connect
         self.running = False
         self.terminal_pid = None
         self.terminal_master = None
@@ -286,9 +288,117 @@ class MeshellService:
                 print(f"Error handling terminal input: {e}")
                 break
 
-    def on_message_received(self, packet):
-        """Handle incoming messages from Meshtastic."""
+    @staticmethod
+    def nodenum_matches_key(nodenum, key_bytes):
+        """Meshtastic node numbers are CRC32 of the public key.
+        A spoofed 'from' with a foreign key fails this check."""
+        return zlib.crc32(key_bytes) & 0xFFFFFFFF == nodenum
+
+    def lookup_nodedb_key(self, sender_num):
+        """Unused: channel-PSK messages are ignored entirely (DMs only)."""
         try:
+            node_info = self.interface.nodesByNum.get(sender_num)
+        except (AttributeError, TypeError):
+            return None
+        if not node_info:
+            return None
+        raw_key = (node_info.get("user") or {}).get("publicKey")
+        return self.normalize_public_key(raw_key)
+
+    @staticmethod
+    def normalize_public_key(raw):
+        """Normalize a public key from any source to 32 raw bytes, else None.
+        Accepts raw bytes, hex string, or base64 (the JSON-dict encoding)."""
+        if raw is None:
+            return None
+        if isinstance(raw, (bytes, bytearray)):
+            b = bytes(raw)
+            return b if len(b) == 32 else None
+        if isinstance(raw, str):
+            s = re.sub(r"[\s:]", "", raw.strip())
+            if s.startswith("0x"):
+                s = s[2:]
+            try:
+                b = bytes.fromhex(s)
+                if len(b) == 32:
+                    return b
+            except ValueError:
+                pass
+            try:
+                b = base64.b64decode(s + "=" * (-len(s) % 4), validate=True)
+                if len(b) == 32:
+                    return b
+            except Exception:
+                pass
+        return None
+
+    def authenticate_sender(self, packet, sender_num):
+        """Verify the sender's identity from a PKI direct message only.
+
+        Only DMs (unicast 'to', pki_encrypted, sender key in the packet) are
+        accepted; channel/broadcast messages are ignored entirely. Fail closed:
+        every missing or mismatched field rejects the message. Returns None on
+        success, or the human-readable reason for rejection."""
+        # Must be addressed directly to us (not broadcast).
+        if packet.get('to') != self.node_id:
+            return f"not a DM to us (to={self.fmt_node(packet.get('to'))})"
+
+        # Firmware flags PKI-encrypted DMs.
+        pki = packet.get('pkiEncrypted') or packet.get('pki_encrypted')
+        if not pki:
+            return "not PKI-encrypted (public/channel PSK message)"
+
+        # The sender's public key must be carried in the packet.
+        raw_key = packet.get('publicKey') or packet.get('public_key')
+        sender_key = self.normalize_public_key(raw_key)
+        if sender_key is None:
+            return "PKI DM without a valid 32-byte public key in packet"
+
+        # Node number must be the CRC32 of the key: blocks nodenum spoofing.
+        if not self.nodenum_matches_key(sender_num, sender_key):
+            return (f"key spoofing: node number {sender_num:#010x} != "
+                    f"CRC32(key)={zlib.crc32(sender_key) & 0xFFFFFFFF:#010x}")
+
+        if sender_key != self.public_key:
+            return (f"public key mismatch (sender key "
+                    f"{self.fingerprint(raw_key)}, expected {self.fingerprint(self.public_key)})")
+
+        return None
+
+    @staticmethod
+    def fingerprint(raw):
+        """Short stable fingerprint of a public key for logs (raw/hex/base64)."""
+        key = MeshellService.normalize_public_key(raw)
+        if key is None:
+            return "none"
+        return key.hex()[:12]
+
+    @staticmethod
+    def fmt_node(val):
+        """Format a node number for logs; tolerate non-int 'to'/'from' values."""
+        if isinstance(val, int):
+            return f"!{val:08x} ({val})"
+        return repr(val)
+
+    def on_message_received(self, packet, interface=None):
+        """Handle incoming messages from Meshtastic (PKI DMs only).
+
+        Every ignored text message is logged to stdout with the reason.
+        Accepts the extra 'interface' kwarg that meshtastic publishes with
+        each packet (pubsub rejects unknown kwargs otherwise)."""
+        try:
+            # Only direct messages addressed to the local node are considered.
+            if packet.get('to') != self.node_id:
+                # Log broadcasts/channel text messages so public traffic is visible.
+                decoded = packet.get('decoded') or {}
+                port = decoded.get('portnum') or decoded.get('port')
+                if port == 'TEXT_MESSAGE_APP':
+                    text = decoded.get('text') or ""
+                    print(f"IGNORED: text from {self.fmt_node(packet.get('from'))} "
+                          f"to {self.fmt_node(packet.get('to'))}: not addressed to us "
+                          f"(public channel/broadcast): {repr(text)}")
+                return
+
             # Check if this is a TEXT_MESSAGE_APP packet
             if 'decoded' in packet:
                 decoded = packet['decoded']
@@ -311,51 +421,22 @@ class MeshellService:
                             message = str(payload)
 
                     if message:
-                        sender_node_id = packet.get('from', 'unknown')
-                        # Check if the sender is the authorized node (either format)
-                        # Convert the sender to decimal for comparison if needed
-                        try:
-                            sender_as_decimal = int(sender_node_id)
-                        except:
-                            # If it's in hex format, convert to decimal
-                            if sender_node_id.startswith('!'):
-                                try:
-                                    sender_as_decimal = int(sender_node_id[1:], 16)
-                                except:
-                                    sender_as_decimal = None
-                            else:
-                                sender_as_decimal = None
-
-                        # First check node ID (faster check)
-                        if sender_as_decimal != self.authorized_node_decimal:
-                            print(f"IGNORE: Command from unauthorized node {sender_node_id}: {message}")
+                        # 'from' is normally an int nodenum; tolerate string forms.
+                        sender_num = self.parse_node_id(str(packet.get('from', '')))
+                        if sender_num is None:
+                            print(f"IGNORED: text with unparseable sender "
+                                  f"{self.fmt_node(packet.get('from'))}: {repr(message)}")
                             return
 
-                        # Public key check is MANDATORY: a null/missing key is never a success.
-                        sender_public_key = packet.get('public_key', None)
-
-                        if isinstance(sender_public_key, str):
-                            try:
-                                # If it's hex string, decode it
-                                sender_public_key_bytes = bytes.fromhex(sender_public_key)
-                            except ValueError:
-                                sender_public_key_bytes = None
-                        elif isinstance(sender_public_key, (bytes, bytearray)):
-                            sender_public_key_bytes = bytes(sender_public_key)
-                        else:
-                            sender_public_key_bytes = None
-
-                        if sender_public_key_bytes is None or len(sender_public_key_bytes) != 32:
-                            print(f"IGNORE: Command from node {sender_node_id} with missing/invalid public key")
+                        # Identity check is fail-closed: the sender's key must be
+                        # verifiable from the PKI DM packet and match --key.
+                        auth_reason = self.authenticate_sender(packet, sender_num)
+                        if auth_reason is not None:
+                            print(f"IGNORED: text from {self.fmt_node(sender_num)} "
+                                  f"(unauthenticated): reason: {auth_reason}: {repr(message)}")
                             return
 
-                        # Configured key was validated at startup; the sentinel fallback
-                        # guarantees this comparison can never be skipped.
-                        if sender_public_key_bytes != self.public_key:
-                            print(f"IGNORE: Command from node {sender_node_id} with mismatched public key")
-                            return
-
-                        print(f"IN: Command from node {sender_node_id}: {message}")
+                        print(f"IN: Command from node {sender_num:#010x}: {message}")
 
                         # Add CR if not present and send to terminal
                         if not message.endswith('\n'):
