@@ -19,7 +19,6 @@ from meshtastic import mesh_pb2, node
 import signal
 import errno
 import re
-import zlib
 
 # Configuration constants
 MAX_MESSAGE_LENGTH = 200
@@ -295,13 +294,6 @@ class MeshellService:
                 print(f"Error handling terminal input: {e}")
                 break
 
-    @staticmethod
-    def nodenum_matches_key(nodenum, key_bytes):
-        """Meshtastic node numbers are CRC32 of the public key.
-        Mismatch means the packet's 'from'/key pair is inconsistent (spoofed),
-        not merely that the sender is an unknown node."""
-        return zlib.crc32(key_bytes) & 0xFFFFFFFF == nodenum
-
     def lookup_nodedb_key(self, sender_num):
         """Unused: channel-PSK messages are ignored entirely (DMs only)."""
         try:
@@ -357,28 +349,25 @@ class MeshellService:
         if not pki:
             return "not PKI-encrypted (public/channel PSK message)"
 
-        # The sender's public key must be carried in the packet.
-        raw_key = packet.get('publicKey') or packet.get('public_key')
+        # The sender's public key is carried in the packet as 'publicKey'
+        # (camelCase: the library converts MeshPacket via protobuf
+        # MessageToDict, which emits camelCase field names). Mandatory.
+        raw_key = packet.get('publicKey')
         sender_key = self.normalize_public_key(raw_key)
         if sender_key is None:
             return "PKI DM without a valid 32-byte public key in packet"
 
-        # The configured node must be whitelisted first. A foreign-but-valid
-        # key (CRC32 matches its own nodenum) is simply not authorized, NOT
-        # spoofing — it just proves the packet's from/key pair is self-consistent.
-        expected_nodenum = zlib.crc32(self.public_key) & 0xFFFFFFFF
-        if sender_num != expected_nodenum:
-            return (f"unauthorized node !{sender_num:08x} "
-                    f"(whitelisted node is !{expected_nodenum:08x})")
+        # Both CLI bindings must match, independently: the sender's nodenum
+        # must be the whitelisted --node AND the carried key must be --key.
+        # No CRC32(nodenum == key) assumption: a node can regenerate its key
+        # pair, so nodenum and key are bound only by what the operator passed
+        # on the CLI. The firmware decrypts PKI DMs with the sender's public
+        # key and populates 'publicKey' from that verified key, so requiring
+        # both bindings ties the exact node ID to the exact public key.
+        if sender_num != self.authorized_node_decimal:
+            return (f"unauthorized node {self.fmt_node(sender_num)} "
+                    f"(whitelisted node is {self.fmt_node(self.authorized_node_decimal)})")
 
-        # Node number must be the CRC32 of the carried key: blocks nodenum
-        # spoofing — a real node claiming someone else's nodenum can't produce
-        # that nodenum from its own key.
-        if not self.nodenum_matches_key(sender_num, sender_key):
-            return (f"key spoofing: node number !{sender_num:08x} != "
-                    f"CRC32(carried key)=!{zlib.crc32(sender_key) & 0xFFFFFFFF:08x}")
-
-        # Whitelisted nodenum but a different key in the packet.
         if sender_key != self.public_key:
             return (f"public key mismatch (sender key "
                     f"{self.fingerprint(raw_key)}, expected {self.fingerprint(self.public_key)})")

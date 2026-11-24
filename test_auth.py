@@ -7,13 +7,13 @@ import io
 import queue
 import re
 import unittest
-import zlib
 from contextlib import redirect_stdout
 
 from meshell import MeshellService
 
 KEY = bytes(range(1, 33))                      # fake 32-byte X25519 key
-NODE_DEC = zlib.crc32(KEY) & 0xFFFFFFFF        # nodenum == CRC32(pubkey)
+NODE_DEC = 0xDEADBEEF                          # whitelisted node (--node)
+EVIL_KEY = bytes(32)                           # attacker's key (regenerated-pair case allowed)
 
 
 def make_service():
@@ -113,29 +113,42 @@ class TestAuth(unittest.TestCase):
                             r"without a valid 32-byte public key")
 
     def test_mismatched_key_rejected(self):
-        # bytes(32) with our nodenum: caught by the CRC32(key) binding first.
-        self.assert_ignored(pkt(key=bytes(32)), r"key spoofing")
+        # Right nodenum, different key in the packet (e.g. attacker's key).
+        self.assert_ignored(pkt(key=EVIL_KEY), r"public key mismatch")
 
     def test_spoofed_nodenum_rejected(self):
-        # Right key, wrong node number (not CRC32 of the key).
+        # Right key, wrong node number: fails the --node binding.
         self.assert_ignored(pkt(sender_num=0xCAFEBABE, key=None),
-                            r"key spoofing.*CRC32\(key\)")
+                            r"unauthorized node.*whitelisted node is")
 
     def test_wrong_sender_no_key_match_rejected(self):
-        # Attacker DMs us spoofing our nodenum but carrying their own key:
-        # CRC32(attacker key) != claimed nodenum -> caught by the CRC binding.
-        evil = bytes(32)
-        self.assert_ignored(pkt(key_b64=base64.b64encode(evil).decode()),
-                            r"key spoofing")
-
-    def test_foreign_valid_crc_key_rejected(self):
-        # Attacker's DM to us with attacker's nodenum + own valid-CRC key:
-        # passes the CRC binding, caught by the configured-key mismatch.
-        evil = bytes(32)
-        evil_num = zlib.crc32(evil) & 0xFFFFFFFF
-        self.assert_ignored(pkt(sender_num=evil_num,
-                                key_b64=base64.b64encode(evil).decode()),
+        # Attacker DMs us spoofing the whitelisted nodenum but carrying their
+        # own key: fails the --key binding.
+        self.assert_ignored(pkt(key_b64=base64.b64encode(EVIL_KEY).decode()),
                             r"public key mismatch")
+
+    def test_foreign_valid_key_rejected(self):
+        # Attacker's DM to us with their own nodenum + their own key: fails
+        # both bindings; the node check comes first.
+        self.assert_ignored(pkt(sender_num=0x12345678,
+                                key_b64=base64.b64encode(EVIL_KEY).decode()),
+                            r"unauthorized node")
+
+    def test_regenerated_key_pair_accepted(self):
+        # A node may regenerate its keypair: nodenum need NOT be CRC32(key).
+        # If the operator whitelists that exact (node, key) pair, it passes.
+        new_key = bytes(range(100, 132))
+        self.s.public_key = new_key
+        executed, log = self.feed(pkt(key=new_key))
+        self.assertEqual(executed, ["ls\n"])
+        self.assertNotIn("IGNORED", log)
+
+    def test_snake_case_key_field_rejected(self):
+        # Only camelCase 'publicKey' is accepted (the real field the library
+        # delivers); snake_case lookalike counts as a missing key.
+        p = pkt(key=False)
+        p["public_key"] = base64.b64encode(KEY).decode()
+        self.assert_ignored(p, r"without a valid 32-byte public key")
 
     def test_non_text_portnum_ignored(self):
         # Non-text ports are not commands; no log required.
