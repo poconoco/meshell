@@ -15,8 +15,6 @@ import queue
 import base64
 from pubsub import pub
 from meshtastic.serial_interface import SerialInterface
-from meshtastic import mesh_pb2, node
-import signal
 import errno
 import re
 
@@ -56,11 +54,8 @@ class MeshellService:
         self.terminal_process = None
         self.terminal_input_queue = queue.Queue()
         self.terminal_thread = None
-        self.output_buffer = ""
         self.buffer_lock = threading.Lock()
-        # Store both decimal and hex representations for comparison
         self.authorized_node_decimal = self.node_id
-        self.authorized_node_hex = f"!{self.node_id:08x}"
         self.last_output_time = time.time()
         self.message_buffer = ""
         self.last_command = ""
@@ -72,6 +67,7 @@ class MeshellService:
     def parse_node_id(self, node_id_str):
         """Parse node ID, handling both decimal and hex formats."""
         # Remove any leading ! if present
+        node_id_str = str(node_id_str).strip()
         if node_id_str.startswith('!'):
             node_id_str = node_id_str[1:]
 
@@ -261,13 +257,28 @@ class MeshellService:
                 # Clean up message for sending - BUT KEEP newlines
                 message_to_send = message_to_send.rstrip('\r')  # Only remove \r, keep \n
 
-                print(f"Sending terminal output: {repr(message_to_send)}")
-                # Add to message queue instead of sending directly
-                if self.interface:
-                    # Send to node using queue with proper delay
-                    self.message_queue.put((message_to_send, self.authorized_node_decimal))
-                else:
-                    print("ERROR: Interface not connected, cannot send message")
+                # Chunk by BYTES (Meshtastic limits the UTF-8 payload, not chars).
+                msg_bytes = message_to_send.encode('utf-8')
+                chunks = []
+                while msg_bytes:
+                    cut = min(MAX_MESSAGE_LENGTH, len(msg_bytes))
+                    if cut < len(msg_bytes):
+                        # Don't split a multi-byte UTF-8 character in half.
+                        while cut > 0 and (msg_bytes[cut] & 0xC0) == 0x80:
+                            cut -= 1
+                    chunks.append(msg_bytes[:cut].decode('utf-8', errors='ignore'))
+                    msg_bytes = msg_bytes[cut:]
+
+                # Queue overflow is only possible while the interface is down;
+                # drop the tail instead of blocking inside buffer_lock.
+                dropped = max(0, len(chunks) - MESSAGE_QUEUE_MAXSIZE)
+                if dropped:
+                    print(f"WARNING: message queue full, dropping {dropped} chunk(s)")
+                    chunks = chunks[:MESSAGE_QUEUE_MAXSIZE]
+
+                for chunk in chunks:
+                    print(f"Sending terminal output: {repr(chunk)}")
+                    self.message_queue.put((chunk, self.authorized_node_decimal))
 
             self.message_buffer = remaining_buffer
 
@@ -279,12 +290,8 @@ class MeshellService:
                 try:
                     data = self.terminal_input_queue.get_nowait()
                     if data:
-                        # Store the last command for filtering
-                        if data.strip() and not data.strip().endswith('\n'):
-                            self.last_command = data.strip()
-                        else:
-                            self.last_command = data.strip('\n')
-
+                        # Store the last command for filtering (echo suppression)
+                        self.last_command = data.strip()
                         os.write(self.terminal_master, data.encode('utf-8'))
                 except queue.Empty:
                     pass
@@ -293,17 +300,6 @@ class MeshellService:
             except Exception as e:
                 print(f"Error handling terminal input: {e}")
                 break
-
-    def lookup_nodedb_key(self, sender_num):
-        """Unused: channel-PSK messages are ignored entirely (DMs only)."""
-        try:
-            node_info = self.interface.nodesByNum.get(sender_num)
-        except (AttributeError, TypeError):
-            return None
-        if not node_info:
-            return None
-        raw_key = (node_info.get("user") or {}).get("publicKey")
-        return self.normalize_public_key(raw_key)
 
     @staticmethod
     def normalize_public_key(raw):
@@ -408,49 +404,49 @@ class MeshellService:
                           f"(public channel/broadcast): {repr(text)}")
                 return
 
-            # Check if this is a TEXT_MESSAGE_APP packet
-            if 'decoded' in packet:
-                decoded = packet['decoded']
-                # Some versions use 'portnum', others use 'port'
-                port = decoded.get('portnum') or decoded.get('port')
-                if port == 'TEXT_MESSAGE_APP':
-                    # Get the message content
-                    message = None
-                    if 'text' in decoded:
-                        message = decoded['text']
-                    elif 'payload' in decoded:
-                        # Try to decode payload if text not present
-                        payload = decoded['payload']
-                        if isinstance(payload, bytes):
-                            try:
-                                message = payload.decode('utf-8')
-                            except:
-                                message = payload.decode('utf-8', errors='ignore')
-                        else:
-                            message = str(payload)
+            # Only TEXT_MESSAGE_APP packets are considered.
+            decoded = packet.get('decoded') or {}
+            # Some versions use 'portnum', others use 'port'
+            port = decoded.get('portnum') or decoded.get('port')
+            if port != 'TEXT_MESSAGE_APP':
+                return
 
-                    if message:
-                        # 'from' is normally an int nodenum; tolerate string forms.
-                        sender_num = self.parse_node_id(str(packet.get('from', '')))
-                        if sender_num is None:
-                            print(f"IGNORED: text with unparseable sender "
-                                  f"{self.fmt_node(packet.get('from'))}: {repr(message)}")
-                            return
+            # Get the message content
+            message = None
+            if 'text' in decoded:
+                message = decoded['text']
+            elif 'payload' in decoded:
+                # Try to decode payload if text not present
+                payload = decoded['payload']
+                if isinstance(payload, (bytes, bytearray)):
+                    message = payload.decode('utf-8', errors='ignore')
+                else:
+                    message = str(payload)
 
-                        # Identity check is fail-closed: the sender's key must be
-                        # verifiable from the PKI DM packet and match --key.
-                        auth_reason = self.authenticate_sender(packet, sender_num)
-                        if auth_reason is not None:
-                            print(f"IGNORED: text from {self.fmt_node(sender_num)} "
-                                  f"(unauthenticated): reason: {auth_reason}: {repr(message)}")
-                            return
+            if not message:
+                return
 
-                        print(f"IN: Command from node !{sender_num:08x} ({sender_num}): {message}")
+            # 'from' is normally an int nodenum; tolerate string forms.
+            sender_num = self.parse_node_id(packet.get('from', ''))
+            if sender_num is None:
+                print(f"IGNORED: text with unparseable sender "
+                      f"{self.fmt_node(packet.get('from'))}: {repr(message)}")
+                return
 
-                        # Add CR if not present and send to terminal
-                        if not message.endswith('\n'):
-                            message += '\n'
-                        self.terminal_input_queue.put(message)
+            # Identity check is fail-closed: the sender's key must be
+            # verifiable from the PKI DM packet and match --key.
+            auth_reason = self.authenticate_sender(packet, sender_num)
+            if auth_reason is not None:
+                print(f"IGNORED: text from {self.fmt_node(sender_num)} "
+                      f"(unauthenticated): reason: {auth_reason}: {repr(message)}")
+                return
+
+            print(f"IN: Command from node {self.fmt_node(sender_num)}: {message}")
+
+            # Add CR if not present and send to terminal
+            if not message.endswith('\n'):
+                message += '\n'
+            self.terminal_input_queue.put(message)
         except Exception as e:
             print(f"Error processing message: {e}")
             # Don't let message processing errors crash the service
@@ -525,10 +521,10 @@ class MeshellService:
             if destination_id is None:
                 destination_id = self.node_id
 
-            # Make sure message is not too long (200 bytes max)
-            if len(message) > MAX_MESSAGE_LENGTH:
-                message = message[:MAX_MESSAGE_LENGTH]
-                print("Message truncated to 200 characters")
+            # Make sure message is not too long (200 BYTES max; process_buffer
+            # already chunks, this is a safety net for direct callers).
+            msg_bytes = message.encode('utf-8')[:MAX_MESSAGE_LENGTH]
+            message = msg_bytes.decode('utf-8', errors='ignore')
 
             # Send the message via Meshtastic
             if self.interface:
@@ -568,7 +564,7 @@ class MeshellService:
         print("Joining threads...")
         for thread in threads_to_join:
             if thread and thread.is_alive():
-                thread.join(timeout=5)  # Wait up to 2 seconds for each thread
+                thread.join(timeout=5)  # Wait up to 5 seconds for each thread
 
         # Cleanup terminal
         print("Shutting down virtual terminal...")
