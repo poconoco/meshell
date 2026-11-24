@@ -44,7 +44,7 @@ class MeshellService:
         self.node_id = self.parse_node_id(node_id)
         # Fail closed: an unusable configured key must never mean "skip the check".
         # Invalid input becomes a non-matching 32-byte sentinel instead of None.
-        self.public_key = self.parse_public_key(public_key) or bytes(32)
+        self.public_key = self.normalize_public_key(public_key) or bytes(32)
         self.interface = None
         self.my_node_num = None  # local radio's own nodenum, filled after connect
         self.running = False
@@ -64,7 +64,8 @@ class MeshellService:
         self.message_sender_thread = None
         self.message_send_lock = threading.Lock()
 
-    def parse_node_id(self, node_id_str):
+    @staticmethod
+    def parse_node_id(node_id_str):
         """Parse node ID, handling both decimal and hex formats."""
         # Remove any leading ! if present
         node_id_str = str(node_id_str).strip()
@@ -81,7 +82,8 @@ class MeshellService:
             except ValueError:
                 return None
 
-    def parse_public_key(self, public_key_str):
+    @staticmethod
+    def parse_public_key(public_key_str):
         """Parse the configured public key into raw bytes.
 
         Accepts hex (with optional spaces/colons/'0x' prefix) or base64.
@@ -189,9 +191,10 @@ class MeshellService:
                             # Process the buffer to send messages when needed
                             self.process_buffer()
                 else:
-                    # Check if timeout has occurred for buffered data
-                    if self.message_buffer and (time.time() - self.last_output_time) > TERMINAL_TIMEOUT:
-                        self.process_buffer()
+                    # Timeout check for buffered data. process_buffer()
+                    # acquires buffer_lock itself and re-checks emptiness +
+                    # TERMINAL_TIMEOUT, so no unprotected read here.
+                    self.process_buffer()
 
             except OSError as e:
                 if e.errno != errno.EIO:
@@ -276,9 +279,17 @@ class MeshellService:
                     print(f"WARNING: message queue full, dropping {dropped} chunk(s)")
                     chunks = chunks[:MESSAGE_QUEUE_MAXSIZE]
 
+                # put() would block while we hold buffer_lock (drain rate is
+                # 1 msg / SEND_DELAY_SECONDS), stalling read_terminal_output.
+                sent = 0
                 for chunk in chunks:
+                    try:
+                        self.message_queue.put_nowait((chunk, self.authorized_node_decimal))
+                    except queue.Full:
+                        print(f"WARNING: message queue full, dropping remaining {len(chunks) - sent} chunk(s)")
+                        break
                     print(f"Sending terminal output: {repr(chunk)}")
-                    self.message_queue.put((chunk, self.authorized_node_decimal))
+                    sent += 1
 
             self.message_buffer = remaining_buffer
 
@@ -392,6 +403,11 @@ class MeshellService:
         Accepts the extra 'interface' kwarg that meshtastic publishes with
         each packet (pubsub rejects unknown kwargs otherwise)."""
         try:
+            # Lazy fallback: if myInfo wasn't populated at connect() time, the
+            # 'to' check would silently drop every DM until a daemon restart.
+            if self.my_node_num is None and self.interface and self.interface.myInfo:
+                self.my_node_num = self.interface.myInfo.my_node_num
+
             # Only direct messages addressed to the local radio are considered.
             if packet.get('to') != self.my_node_num:
                 # Log broadcasts/channel text messages so public traffic is visible.
@@ -599,12 +615,12 @@ def main():
     args = parser.parse_args()
 
     # Fail fast: a missing/unparseable public key must not run as an open shell.
-    parsed_key = MeshellService.parse_public_key(None, args.key)
+    parsed_key = MeshellService.parse_public_key(args.key)
     if parsed_key is None:
         print("ERROR: --key is required and must be a valid 32-byte public key (hex or base64)")
         sys.exit(1)
 
-    parsed_node = MeshellService.parse_node_id(None, args.node)
+    parsed_node = MeshellService.parse_node_id(args.node)
     if parsed_node is None:
         print("ERROR: --node is not a valid node ID")
         sys.exit(1)
