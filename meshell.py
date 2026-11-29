@@ -65,6 +65,9 @@ class MeshellService:
         self.message_queue = queue.Queue(maxsize=MESSAGE_QUEUE_MAXSIZE)
         self.message_sender_thread = None
         self.message_send_lock = threading.Lock()
+        # Serial link loss is fatal by design: no auto-reconnect. The reader
+        # thread sets this and the main loop exits with a non-zero code.
+        self.connection_lost = False
 
     @staticmethod
     def parse_node_id(node_id_str):
@@ -526,6 +529,18 @@ class MeshellService:
             print(f"Error processing message: {e}")
             # Don't let message processing errors crash the service
 
+    def on_connection_lost(self, interface=None):
+        """Called when the meshtastic library reports the serial link is gone.
+
+        By design there is NO auto-reconnect: a lost serial connection is a
+        fatal error. The main loop sees connection_lost and exits non-zero so
+        a supervisor (systemd Restart=, docker, etc.) can restart the service
+        with a fresh connect()."""
+        print("ERROR: Meshtastic connection lost (serial link down). "
+              "Shutting down with error.", flush=True)
+        self.connection_lost = True
+        self.running = False
+
     def start(self):
         """Start the service."""
         # SIGTERM (systemd stop / plain `kill`) must shut down cleanly like
@@ -542,14 +557,17 @@ class MeshellService:
 
         if not self.connect():
             print("Failed to connect to Meshtastic device")
-            return
+            return 1
 
         if not self.create_terminal():
             print("Failed to create terminal")
-            return
+            return 1
 
         # Register the callback for incoming messages
         pub.subscribe(self.on_message_received, "meshtastic.receive")
+        # meshtastic publishes this when its reader thread dies (USB radio
+        # unplugged, SerialException, ...). Fatal: stop with an error code.
+        pub.subscribe(self.on_connection_lost, "meshtastic.connection.lost")
         print("Service started. Waiting for messages...")
 
         self.running = True
@@ -575,6 +593,9 @@ class MeshellService:
         finally:
             # Runs on ANY exit path, including a raised exception in start().
             self.stop()
+
+        # Exit code contract: 0 = clean stop (Ctrl-C/SIGTERM), 1 = serial link lost.
+        return 1 if self.connection_lost else 0
 
     def message_sender_loop(self):
         """Loop to send messages from the queue with proper delays."""
@@ -689,6 +710,14 @@ class MeshellService:
             except Exception as e:
                 print(f"Error closing terminal master: {e}")
 
+        # Unsubscribe from meshtastic events so no callbacks fire after teardown
+        for topic, cb in (("meshtastic.receive", self.on_message_received),
+                          ("meshtastic.connection.lost", self.on_connection_lost)):
+            try:
+                pub.unsubscribe(cb, topic)
+            except Exception:
+                pass  # was never subscribed (connect failed early)
+
         print("Closing Meshtastic interface...")
         if self.interface:
             try:
@@ -719,7 +748,7 @@ def main():
 
     # Create and start the service
     service = MeshellService(args.port, args.node, args.key)
-    service.start()
+    sys.exit(service.start())
 
 
 if __name__ == '__main__':
