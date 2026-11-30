@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Offline unit tests for Meshell authentication (PKI DM only, no radio needed).
+"""Offline unit tests for Meshell (PKI DM auth, node ID parsing; no radio needed).
 
 Also asserts that every ignored message is logged to stdout with a reason."""
 import base64
 import io
 import queue
 import re
+import time
 import unittest
 from contextlib import redirect_stdout
+
+from pubsub import pub
 
 from meshell import MeshellService
 
@@ -46,6 +49,79 @@ def pkt(sender_num=NODE_DEC, to=0x3F112FD9, pki=True, key_b64=None, key=False,
     return p
 
 
+class FakeIface:
+    def sendText(self, *a, **k): pass
+    def close(self): pass
+
+
+def make_full_service():
+    """Service with fake interface + real pty, ready for start()/stop()."""
+    s = make_service()
+    s.port = "/dev/null"
+    s.running = False
+    s.buffer_lock = __import__("threading").Lock()
+    s.message_buffer = ""
+    s.last_output_time = time.time()
+    s.last_command = ""
+    s.message_queue = queue.Queue(maxsize=25)
+    s.terminal_thread = None
+    s.message_sender_thread = None
+    s.input_thread = None
+    s.terminal_process = None
+    s.terminal_master = None
+    s.connection_lost = False
+    s.interface = FakeIface()
+    s.connect = lambda: True
+    return s
+
+
+class TestConnectionLoss(unittest.TestCase):
+    """Serial link loss is fatal: no auto-reconnect, service must exit non-zero."""
+
+    def setUp(self):
+        self.s = make_service()
+        self.s.connection_lost = False
+        self.s.running = True
+
+    def test_connection_lost_sets_flags(self):
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.s.on_connection_lost(interface=None)
+        self.assertTrue(self.s.connection_lost)
+        self.assertFalse(self.s.running)  # main loop exits -> stop() runs
+        self.assertIn("connection lost", buf.getvalue())
+
+    def test_start_returns_error_code_on_loss(self):
+        import threading as _th
+        s = make_full_service()
+        result = {}
+
+        def run():
+            result["rc"] = s.start()
+
+        t = _th.Thread(target=run, daemon=True)
+        t.start()
+        time.sleep(0.8)
+        pub.sendMessage("meshtastic.connection.lost", interface=s.interface)
+        t.join(timeout=15)
+        self.assertEqual(result.get("rc"), 1)
+
+    def test_start_returns_zero_on_clean_stop(self):
+        import threading as _th
+        s = make_full_service()
+        result = {}
+
+        def run():
+            result["rc"] = s.start()
+
+        t = _th.Thread(target=run, daemon=True)
+        t.start()
+        time.sleep(0.8)
+        s.running = False  # like SIGTERM handler
+        t.join(timeout=15)
+        self.assertEqual(result.get("rc"), 0)
+        self.assertFalse(s.connection_lost)
+
 class TestParse(unittest.TestCase):
     def test_node_id_formats(self):
         s = make_service()
@@ -53,6 +129,37 @@ class TestParse(unittest.TestCase):
         self.assertEqual(s.parse_node_id("%08x" % NODE_DEC), NODE_DEC)
         self.assertEqual(s.parse_node_id(str(NODE_DEC)), NODE_DEC)
         self.assertIsNone(s.parse_node_id("zz"))
+        # '!'-prefixed values made only of digits are HEX nodenums, not decimal
+        # (e.g. node !00123456): misparsing them as decimal silently rejects
+        # every DM from that node.
+        self.assertEqual(s.parse_node_id("!00123456"), 0x00123456)
+        self.assertEqual(s.parse_node_id("0x12345678"), 0x12345678)
+        # Bare all-digits stays decimal.
+        self.assertEqual(s.parse_node_id("305419896"), 305419896)
+        # Out of uint32 range can never match a real nodenum.
+        self.assertIsNone(s.parse_node_id("!1234567890abcdef"))
+        self.assertIsNone(s.parse_node_id(""))
+
+    def test_sender_with_digit_only_hex_node(self):
+        # End-to-end: whitelisted node !00123456 (hex nodenum of decimal
+        # 1193046) must authenticate when meshtastic delivers 'from' as int.
+        s = make_service()
+        s.node_id = 0x00123456
+        s.authorized_node_decimal = 0x00123456
+        executed = []
+        put = s.terminal_input_queue.put
+
+        def spy(data):
+            executed.append(data)
+            put(data)
+
+        s.terminal_input_queue.put = spy
+        buf = io.StringIO()
+        p = pkt(sender_num=0x00123456, key=None)
+        with redirect_stdout(buf):
+            s.on_message_received(p)
+        self.assertEqual(executed, ["ls\n"])
+        self.assertNotIn("IGNORED", buf.getvalue())
 
     def test_key_formats(self):
         s = make_service()

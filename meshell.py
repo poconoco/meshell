@@ -4,6 +4,7 @@ Meshell - Meshtastic Terminal Router
 A service that creates a virtual terminal and connects it to a Meshtastic node via USB.
 """
 import argparse
+import signal
 import sys
 import os
 import subprocess
@@ -54,6 +55,7 @@ class MeshellService:
         self.terminal_process = None
         self.terminal_input_queue = queue.Queue()
         self.terminal_thread = None
+        self.input_thread = None
         self.buffer_lock = threading.Lock()
         self.authorized_node_decimal = self.node_id
         self.last_output_time = time.time()
@@ -63,24 +65,46 @@ class MeshellService:
         self.message_queue = queue.Queue(maxsize=MESSAGE_QUEUE_MAXSIZE)
         self.message_sender_thread = None
         self.message_send_lock = threading.Lock()
+        # Serial link loss is fatal by design: no auto-reconnect. The reader
+        # thread sets this and the main loop exits with a non-zero code.
+        self.connection_lost = False
 
     @staticmethod
     def parse_node_id(node_id_str):
-        """Parse node ID, handling both decimal and hex formats."""
-        # Remove any leading ! if present
-        node_id_str = str(node_id_str).strip()
-        if node_id_str.startswith('!'):
-            node_id_str = node_id_str[1:]
+        """Parse node ID, handling decimal and hex formats.
 
-        # If it's already a number, return it
-        try:
-            return int(node_id_str)
-        except ValueError:
-            # If it's hex, convert it
-            try:
-                return int(node_id_str, 16)
-            except ValueError:
-                return None
+        Precedence rule: an explicit '!' or '0x' prefix (or a string containing
+        a-f letters) means HEX; only a bare all-digits string is DECIMAL.
+        Otherwise '!00123456' would be misread as decimal 123456 and every DM
+        from such a node would be silently rejected as 'unauthorized'.
+        """
+        s = str(node_id_str).strip()
+        if not s:
+            return None
+
+        explicit_hex = False
+        if s.startswith('!'):
+            s, explicit_hex = s[1:], True
+        if s.startswith('0x') or s.startswith('0X'):
+            s, explicit_hex = s[2:], True
+        # Strip any remaining underscores/spaces a user may have typed.
+        s = s.replace('_', '')
+        if not s:
+            return None
+
+        if not explicit_hex and re.fullmatch(r'\d+', s):
+            # Bare all-digits => decimal nodenum.
+            val = int(s)
+        elif re.fullmatch(r'[0-9a-fA-F]+', s):
+            val = int(s, 16)
+        else:
+            return None
+
+        # Meshtastic nodenums are uint32; anything outside the range can never
+        # match a real packet's 'from' field.
+        if not (0 <= val <= 0xFFFFFFFF):
+            return None
+        return val
 
     @staticmethod
     def parse_public_key(public_key_str):
@@ -167,10 +191,40 @@ class MeshellService:
             return True
         except Exception as e:
             print(f"Failed to connect to Meshtastic: {e}")
+            # A half-open interface would let the service 'run' while deaf and
+            # make stop() call close() on a broken object. Drop it.
+            self.interface = None
             return False
 
     def read_terminal_output(self):
-        """Read output from terminal asynchronously."""
+        """Read output from terminal asynchronously.
+
+        Runs a respawn loop: when the bash child exits (EOF/EIO on the master
+        fd, usually because the user ran 'exit'), the pty is recreated and the
+        service keeps working instead of going permanently deaf.
+        """
+        while self.running:
+            if self.terminal_master is None:
+                break
+            alive = self._read_terminal_once()
+            if alive or not self.running:
+                break
+            # Shell died: close the dead master fd and respawn bash.
+            print("Terminal session ended; respawning shell...")
+            try:
+                os.close(self.terminal_master)
+            except OSError:
+                pass
+            self.terminal_master = None
+            self.terminal_process = None
+            with self.buffer_lock:
+                self.message_buffer = ""
+            if not self.create_terminal():
+                break
+
+    def _read_terminal_once(self):
+        """Inner read loop for one pty generation. Returns True if the loop
+        ended because we're shutting down, False if the terminal died."""
         while self.running and self.terminal_master is not None:
             try:
                 # Check if there's data available
@@ -199,10 +253,11 @@ class MeshellService:
             except OSError as e:
                 if e.errno != errno.EIO:
                     print(f"Error reading terminal: {e}")
-                break
+                return False
             except Exception as e:
                 print(f"Unexpected error in terminal reading: {e}")
-                break
+                return False
+        return self.running
 
     def filter_output(self, output):
         # Check if output matches last command (should be filtered out)
@@ -295,18 +350,25 @@ class MeshellService:
 
     def handle_terminal_input(self):
         """Handle input from terminal input queue."""
-        while self.running and self.terminal_master is not None:
+        while self.running:
             try:
                 # Check if there's data to write to terminal
                 try:
                     data = self.terminal_input_queue.get_nowait()
-                    if data:
-                        # Store the last command for filtering (echo suppression)
-                        self.last_command = data.strip()
-                        os.write(self.terminal_master, data.encode('utf-8'))
                 except queue.Empty:
-                    pass
+                    data = None
 
+                if data:
+                    master = self.terminal_master
+                    if master is not None:
+                        try:
+                            # Store the last command for filtering (echo suppression)
+                            self.last_command = data.strip()
+                            os.write(master, data.encode('utf-8'))
+                        except OSError as e:
+                            # Pty died (shell exited): drop the command; the
+                            # reader thread respawns a fresh shell.
+                            print(f"Terminal write failed (session ended?): {e}")
                 time.sleep(0.01)  # Small delay to prevent busy waiting
             except Exception as e:
                 print(f"Error handling terminal input: {e}")
@@ -467,18 +529,45 @@ class MeshellService:
             print(f"Error processing message: {e}")
             # Don't let message processing errors crash the service
 
+    def on_connection_lost(self, interface=None):
+        """Called when the meshtastic library reports the serial link is gone.
+
+        By design there is NO auto-reconnect: a lost serial connection is a
+        fatal error. The main loop sees connection_lost and exits non-zero so
+        a supervisor (systemd Restart=, docker, etc.) can restart the service
+        with a fresh connect()."""
+        print("ERROR: Meshtastic connection lost (serial link down). "
+              "Shutting down with error.", flush=True)
+        self.connection_lost = True
+        self.running = False
+
     def start(self):
         """Start the service."""
+        # SIGTERM (systemd stop / plain `kill`) must shut down cleanly like
+        # Ctrl-C: terminate bash, close the pty master fd, close the interface.
+        def _sig_handler(signum, frame):
+            print(f"Received signal {signum}, stopping...")
+            self.running = False
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                signal.signal(sig, _sig_handler)
+            except (ValueError, OSError):
+                pass  # Not the main thread / platform without the signal
+
         if not self.connect():
             print("Failed to connect to Meshtastic device")
-            return
+            return 1
 
         if not self.create_terminal():
             print("Failed to create terminal")
-            return
+            return 1
 
         # Register the callback for incoming messages
         pub.subscribe(self.on_message_received, "meshtastic.receive")
+        # meshtastic publishes this when its reader thread dies (USB radio
+        # unplugged, SerialException, ...). Fatal: stop with an error code.
+        pub.subscribe(self.on_connection_lost, "meshtastic.connection.lost")
         print("Service started. Waiting for messages...")
 
         self.running = True
@@ -501,7 +590,12 @@ class MeshellService:
                 time.sleep(1)
         except KeyboardInterrupt:
             print("Stopping service...")
+        finally:
+            # Runs on ANY exit path, including a raised exception in start().
             self.stop()
+
+        # Exit code contract: 0 = clean stop (Ctrl-C/SIGTERM), 1 = serial link lost.
+        return 1 if self.connection_lost else 0
 
     def message_sender_loop(self):
         """Loop to send messages from the queue with proper delays."""
@@ -586,10 +680,26 @@ class MeshellService:
         print("Shutting down virtual terminal...")
         if self.terminal_process:
             try:
-                self.terminal_process.terminate()
+                # The shell was started with os.setsid(); signal the whole
+                # process group so child processes of commands die too, not
+                # just bash itself.
+                os.killpg(os.getpgid(self.terminal_process.pid), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    self.terminal_process.terminate()
+                except Exception:
+                    pass
+            try:
                 self.terminal_process.wait(timeout=2)
             except subprocess.TimeoutExpired:
-                self.terminal_process.kill()
+                try:
+                    os.killpg(os.getpgid(self.terminal_process.pid), signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    self.terminal_process.kill()
+                try:
+                    self.terminal_process.wait(timeout=2)
+                except Exception:
+                    pass
             except Exception as e:
                 print(f"Error terminating terminal process: {e}")
 
@@ -600,9 +710,20 @@ class MeshellService:
             except Exception as e:
                 print(f"Error closing terminal master: {e}")
 
+        # Unsubscribe from meshtastic events so no callbacks fire after teardown
+        for topic, cb in (("meshtastic.receive", self.on_message_received),
+                          ("meshtastic.connection.lost", self.on_connection_lost)):
+            try:
+                pub.unsubscribe(cb, topic)
+            except Exception:
+                pass  # was never subscribed (connect failed early)
+
         print("Closing Meshtastic interface...")
         if self.interface:
-            self.interface.close()
+            try:
+                self.interface.close()
+            except Exception as e:
+                print(f"Error closing interface: {e}")
         print("Service stopped")
 
 
@@ -627,7 +748,7 @@ def main():
 
     # Create and start the service
     service = MeshellService(args.port, args.node, args.key)
-    service.start()
+    sys.exit(service.start())
 
 
 if __name__ == '__main__':
